@@ -1,0 +1,2 @@
+requests>=2.28
+tikhub>=2.1.0
