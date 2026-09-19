@@ -1,0 +1,1 @@
+"""douyin-collect web backend."""

@@ -1,0 +1,187 @@
+import { useEffect, useState } from 'react'
+import { NavLink, useLocation } from 'react-router-dom'
+import { api } from '../api.js'
+
+const TYPE_ICONS = {
+  all: '📚',
+  link: '🔗',
+  video: '🎬',
+  note: '📝',
+  image: '🖼️',
+}
+
+export default function Sidebar({
+  current, onSelect, counts, lists, tags, onCreateList, onRefresh, open, onClose, deactivateFilter,
+}) {
+  const [showNewList, setShowNewList] = useState(false)
+  const [newListName, setNewListName] = useState('')
+
+  // 选中项目后自动关闭（手机端）
+  const handleSelect = (sel) => {
+    onSelect(sel)
+    onClose?.()
+  }
+
+  // 在 Settings/monitor 页传入 deactivateFilter=true，高亮全部隐藏（filter 状态仍然跨页面保留）
+  const activeAll = deactivateFilter ? false : current?.kind === 'all'
+  const activeType = (t) => deactivateFilter ? false : (current?.kind === 'type' && current.value === t)
+  const activeList = (l) => deactivateFilter ? false : (current?.kind === 'list' && current.value === l)
+  const activeTag = (t) => deactivateFilter ? false : (current?.kind === 'tag' && current.value === t)
+
+  const submit = async () => {
+    if (!newListName.trim()) return
+    await onCreateList(newListName.trim())
+    setNewListName('')
+    setShowNewList(false)
+  }
+
+  return (
+    <>
+      <div
+        className={'sidebar-backdrop' + (open ? ' open' : '')}
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <aside className={'sidebar' + (open ? ' open' : '')}>
+      <div className="brand">
+        <span className="logo">🎬</span>
+        <span>拾光</span>
+      </div>
+
+      <div className="scroll">
+        {/* 主导航 */}
+        <div className="section">
+          <div
+            className={'item' + (activeAll ? ' active' : '')}
+            onClick={() => handleSelect({ kind: 'all' })}
+          >
+            <span className="icon">{TYPE_ICONS.all}</span>
+            <span className="label">全部</span>
+            <span className="count">{counts.total || 0}</span>
+          </div>
+        </div>
+
+        {/* 类型 */}
+        <div className="section">
+          <div className="section-title">类型</div>
+          {[
+            { key: 'link', label: '链接', icon: TYPE_ICONS.link },
+            { key: 'video', label: '视频', icon: TYPE_ICONS.video },
+            { key: 'note', label: '笔记', icon: TYPE_ICONS.note },
+            { key: 'image', label: '图片', icon: TYPE_ICONS.image },
+          ].map(t => (
+            <div
+              key={t.key}
+              className={'item' + (activeType(t.key) ? ' active' : '')}
+              onClick={() => handleSelect({ kind: 'type', value: t.key })}
+            >
+              <span className="icon">{t.icon}</span>
+              <span className="label">{t.label}</span>
+              <span className="count">{counts[t.key] || 0}</span>
+            </div>
+          ))}
+        </div>
+
+        {/* 列表 */}
+        <div className="section">
+          <div className="section-title">
+            <span>列表</span>
+            <button className="add-btn" title="新建列表" onClick={() => setShowNewList(s => !s)}>+</button>
+          </div>
+          {showNewList && (
+            <div style={{ padding: '4px 6px 8px' }}>
+              <input
+                autoFocus
+                value={newListName}
+                onChange={e => setNewListName(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') submit()
+                  if (e.key === 'Escape') { setShowNewList(false); setNewListName('') }
+                }}
+                placeholder="列表名..."
+                style={{ width: '100%', fontSize: 12 }}
+              />
+            </div>
+          )}
+          {lists.length === 0 && !showNewList && (
+            <div style={{ padding: '4px 10px', color: 'var(--text-faint)', fontSize: 12 }}>
+              还没有列表
+            </div>
+          )}
+          {lists.map(l => (
+            <div
+              key={l.id}
+              className={'item' + (activeList(l.id) ? ' active' : '')}
+              onClick={() => handleSelect({ kind: 'list', value: l.id })}
+            >
+              <span className="icon">{l.icon}</span>
+              <span className="label truncate">{l.name}</span>
+              <span className="count">{l.bookmark_count}</span>
+            </div>
+          ))}
+        </div>
+
+        {/* 标签 */}
+        {tags.length > 0 && (
+          <div className="section">
+            <div className="section-title"><span>标签</span></div>
+            {tags.map(t => (
+              <div
+                key={t.id}
+                className={'item' + (activeTag(t.id) ? ' active' : '')}
+                onClick={() => handleSelect({ kind: 'tag', value: t.id })}
+              >
+                <span className="icon" style={{ color: t.color }}>#</span>
+                <span className="label truncate">{t.name}</span>
+                <span className="count">{t.bookmark_count}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <SidebarBottomNav />
+      <SidebarFooter onRefresh={onRefresh} />
+    </aside>
+    </>
+  )
+}
+
+function SidebarFooter({ onRefresh }) {
+  const [user, setUser] = useState(null)
+  useEffect(() => {
+    api.config().catch(() => {})
+  }, [])
+  return (
+    <div className="footer">
+      <span className="muted" style={{ fontSize: 11 }}>已登录</span>
+      <span className="spacer" />
+      <button className="btn ghost icon" title="刷新" onClick={onRefresh}>↻</button>
+    </div>
+  )
+}
+
+// Sidebar 底部快捷入口：设置 + 监控中心
+function SidebarBottomNav() {
+  const loc = useLocation()
+  const onSettings = loc.pathname.startsWith('/settings')
+  const onMonitor = loc.pathname.startsWith('/monitor')
+  return (
+    <div className="sidebar-bottom-nav">
+      <NavLink
+        to="/settings/tokens"
+        className={'sidebar-bottom-link' + (onSettings ? ' active' : '')}
+      >
+        <span className="icon">⚙️</span>
+        <span className="label">设置</span>
+      </NavLink>
+      <NavLink
+        to="/monitor/jobs"
+        className={'sidebar-bottom-link' + (onMonitor ? ' active' : '')}
+      >
+        <span className="icon">📋</span>
+        <span className="label">监控中心</span>
+      </NavLink>
+    </div>
+  )
+}

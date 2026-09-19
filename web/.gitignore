@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Logs
+server.log
+.dev-logs/
+
+# Frontend — dist/ 和 node_modules/ 在 frontend/.gitignore 里
+
+# 密钥 / 环境（包含云存储 AK/SK）
+.env
