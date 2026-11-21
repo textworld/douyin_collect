@@ -145,6 +145,38 @@ def read_pid() -> int | None:
     return pid
 
 
+def find_port_pid() -> int | None:
+    """找出占用 PORT 的进程 PID（没有则 None）。
+
+    PID 文件可能丢（被误删 / 手工清理 / 机器重启），但进程还在跑——
+    只认 PID 文件的话，stop 杀不掉、start 又撞端口，只能手动 kill。
+    """
+    if IS_WINDOWS:
+        return None
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{PORT}", "-sTCP:LISTEN", "-t"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pids = [int(x) for x in out.stdout.split() if x.strip().isdigit()]
+    return pids[0] if pids else None
+
+
+def is_our_server(pid: int) -> bool:
+    """确认 PID 是本项目的 uvicorn 进程（别误杀别的服务）。"""
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    cmd = out.stdout.strip()
+    return "uvicorn" in cmd and "backend.app:app" in cmd
+
+
 def pid_alive(pid: int) -> bool:
     """跨平台检查进程是否还活着。"""
     try:
@@ -191,8 +223,14 @@ def wait_dead(pid: int, timeout: float = 8.0) -> bool:
 def stop() -> int:
     pid = read_pid()
     if pid is None:
-        warn("未找到 PID 文件，服务可能未在后台运行")
-        return 0
+        # PID 文件丢了，但服务可能还活着（孤儿进程）——按端口找回来
+        port_pid = find_port_pid()
+        if port_pid and is_our_server(port_pid):
+            warn(f"PID 文件缺失，但端口 {PORT} 上有本项目的进程 (PID {port_pid})，按端口清理")
+            pid = port_pid
+        else:
+            warn("未找到 PID 文件，服务可能未在后台运行")
+            return 0
     if not pid_alive(pid):
         warn(f"进程 {pid} 已退出，清理 PID 文件")
         PID_FILE.unlink(missing_ok=True)
@@ -218,6 +256,11 @@ def stop() -> int:
 def status() -> int:
     pid = read_pid()
     if pid is None:
+        # 兜底：PID 文件没了，但端口上可能是本项目在跑
+        port_pid = find_port_pid()
+        if port_pid and is_our_server(port_pid):
+            print(f"状态: 运行中 (PID {port_pid}) — PID 文件缺失（stop 时会按端口清理）")
+            return 0
         print("状态: 未运行")
         return 1
     if pid_alive(pid):
@@ -241,6 +284,14 @@ def start(bg: bool) -> int:
         warn(f"旧进程仍在运行 (PID {pid})，先杀掉...")
         kill_pid(pid)
         wait_dead(pid, timeout=5)
+    else:
+        # PID 文件丢了/进程已死，但端口上可能还挂着本项目的孤儿进程
+        # （不清理的话新进程会直接 "address already in use" 起不来）
+        port_pid = find_port_pid()
+        if port_pid and is_our_server(port_pid):
+            warn(f"发现孤儿进程占用端口 {PORT} (PID {port_pid})，先杀掉...")
+            kill_pid(port_pid)
+            wait_dead(port_pid, timeout=5)
     PID_FILE.unlink(missing_ok=True)
 
     info(f"启动服务 http://{HOST}:{PORT}")
