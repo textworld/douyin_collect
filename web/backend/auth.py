@@ -9,8 +9,7 @@ from pathlib import Path
 import jwt
 from fastapi import Cookie, Header, HTTPException, status
 
-from . import database
-from . import deps
+from . import database, deps
 
 JWT_SECRET = os.environ.get("DOUYIN_WEB_JWT_SECRET") or os.urandom(32).hex()
 JWT_ALGO = "HS256"

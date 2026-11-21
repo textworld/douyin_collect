@@ -79,7 +79,8 @@ def test_tracked_job_ids_parses_thread_names():
     for jid in jids:
         threading.Thread(target=lambda: None, daemon=True, name=f"download-{jid}").start()
 
-    from backend import app as app_mod, database, deps
+    from backend import app as app_mod
+    from backend import database, deps
     # 不能依赖机器上的真实 DB（deps.DB_PATH 默认路径），用干净临时库
     tmp_db = Path(tempfile.mkdtemp(prefix="pjw_test_")) / "t.db"
     database.init_db(tmp_db)
