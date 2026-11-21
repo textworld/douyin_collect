@@ -710,6 +710,126 @@ def count_bookmarks_by_tag(db_path: Path) -> dict[int, int]:
 
 # ─── bookmarks ────────────────────────────────────────────────
 
+#: 排序方式 → ORDER BY 片段（白名单，杜绝把用户输入拼进 SQL）
+BOOKMARK_SORTS: dict[str, str] = {
+    "created_desc": "b.created_at DESC, b.id DESC",
+    "created_asc": "b.created_at ASC, b.id ASC",
+    "updated_desc": "b.updated_at DESC, b.id DESC",
+    "updated_asc": "b.updated_at ASC, b.id ASC",
+    "title_asc": "b.title COLLATE NOCASE ASC, b.id ASC",
+    "title_desc": "b.title COLLATE NOCASE DESC, b.id DESC",
+    # NULL 体积排最后（无论升序降序）
+    "size_desc": "b.content_size IS NULL, b.content_size DESC, b.id DESC",
+    "size_asc": "b.content_size IS NULL, b.content_size ASC, b.id ASC",
+}
+
+DEFAULT_BOOKMARK_SORT = "created_desc"
+
+#: 最新一条 download job（按 ROWID 倒序，created_at 相同也能取到最新那条）
+_LATEST_JOB_JOIN = """
+    LEFT JOIN (
+        SELECT bookmark_id, status FROM (
+            SELECT bookmark_id, status,
+                   ROW_NUMBER() OVER (PARTITION BY bookmark_id ORDER BY ROWID DESC) AS rn
+            FROM jobs WHERE kind = 'download'
+        ) WHERE rn = 1
+    ) lj ON lj.bookmark_id = b.id
+"""
+
+#: 下载状态判定（与 routers/bookmarks._classify_status 语义一致）
+_STATUS_EXPR = """
+    CASE
+        WHEN lj.status IN ('running', 'pending') THEN 'downloading'
+        WHEN b.oss_url IS NOT NULL AND b.oss_url != '' THEN 'cloud'
+        WHEN b.content_path IS NOT NULL AND b.content_path != '' THEN 'local'
+        WHEN lj.status = 'failed' THEN 'failed'
+        ELSE 'pending'
+    END
+"""
+
+
+def _bookmark_filters(
+    *,
+    list_id: int | None = None,
+    type: str | None = None,
+    tag_id: int | None = None,
+    search: str | None = None,
+    method: str | None = None,
+    source_domain: str | None = None,
+    storage: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    size_min: int | None = None,
+    size_max: int | None = None,
+    status: str | None = None,
+) -> tuple[list[str], list, bool]:
+    """构造书签筛选条件。
+
+    返回 ``(where 片段, params, 是否需要 join 最新 job 表)``。
+
+    - ``type`` 支持逗号分隔多选（``"video,gallery"``）
+    - ``storage``: cloud=有 OSS 副本 / local=仅本地有文件 / none=都没有
+    - ``date_from`` / ``date_to``: YYYY-MM-DD，按 created_at 的日期部分比较
+    - ``size_min`` / ``size_max``: content_size 字节数区间
+    - ``status``: cloud/local/downloading/failed/pending（只对 video/gallery 有意义）
+    """
+    where: list[str] = []
+    params: list = []
+    need_job = False
+
+    if list_id is not None:
+        where.append("b.list_id = ?")
+        params.append(list_id)
+    if type:
+        types = [t.strip() for t in type.split(",") if t.strip()]
+        if len(types) == 1:
+            where.append("b.type = ?")
+            params.append(types[0])
+        elif types:
+            where.append(f"b.type IN ({','.join('?' * len(types))})")
+            params.extend(types)
+    if search:
+        where.append("(b.title LIKE ? OR b.description LIKE ? OR b.url LIKE ?)")
+        like = f"%{search}%"
+        params.extend([like, like, like])
+    if method:
+        where.append("b.method = ?")
+        params.append(method)
+    if source_domain:
+        where.append("b.source_domain = ?")
+        params.append(source_domain)
+    if storage == "cloud":
+        where.append("(b.oss_url IS NOT NULL AND b.oss_url != '')")
+    elif storage == "local":
+        where.append("(b.oss_url IS NULL OR b.oss_url = '') AND b.content_path IS NOT NULL AND b.content_path != ''")
+    elif storage == "none":
+        where.append(
+            "(b.oss_url IS NULL OR b.oss_url = '') AND (b.content_path IS NULL OR b.content_path = '')"
+        )
+    if storage:
+        # 存储位置只对媒体类有意义（link/note 谈不上「已下载」），与 status 一致
+        where.append("b.type IN ('video', 'gallery')")
+    if date_from:
+        where.append("substr(b.created_at, 1, 10) >= ?")
+        params.append(date_from)
+    if date_to:
+        where.append("substr(b.created_at, 1, 10) <= ?")
+        params.append(date_to)
+    if size_min is not None:
+        where.append("b.content_size IS NOT NULL AND b.content_size >= ?")
+        params.append(size_min)
+    if size_max is not None:
+        where.append("b.content_size IS NOT NULL AND b.content_size <= ?")
+        params.append(size_max)
+    if status:
+        need_job = True
+        # 状态只对视频/图集有意义（非媒体类一律不参与）
+        where.append("b.type IN ('video', 'gallery')")
+        where.append(f"({_STATUS_EXPR}) = ?")
+        params.append(status)
+
+    return where, params, need_job
+
 
 def list_bookmarks(
     db_path: Path,
@@ -718,29 +838,48 @@ def list_bookmarks(
     type: str | None = None,
     tag_id: int | None = None,
     search: str | None = None,
+    sort: str = DEFAULT_BOOKMARK_SORT,
+    status: str | None = None,
+    method: str | None = None,
+    source_domain: str | None = None,
+    storage: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    size_min: int | None = None,
+    size_max: int | None = None,
     limit: int = 100,
     offset: int = 0,
 ) -> list[dict]:
-    where: list[str] = []
-    params: list = []
-    if list_id is not None:
-        where.append("b.list_id = ?")
-        params.append(list_id)
-    if type:
-        where.append("b.type = ?")
-        params.append(type)
-    if search:
-        where.append("(b.title LIKE ? OR b.description LIKE ? OR b.url LIKE ?)")
-        like = f"%{search}%"
-        params.extend([like, like, like])
+    """列出书签，支持排序与多维筛选。
+
+    筛选全部下推到 SQL（不在 Python 层过滤）——否则 limit/offset 会先截断再过滤，
+    结果数会少于用户预期，翻页也会漏数据。
+    """
+    where, params, need_job = _bookmark_filters(
+        list_id=list_id,
+        type=type,
+        tag_id=tag_id,
+        search=search,
+        method=method,
+        source_domain=source_domain,
+        storage=storage,
+        date_from=date_from,
+        date_to=date_to,
+        size_min=size_min,
+        size_max=size_max,
+        status=status,
+    )
     sql = "SELECT b.* FROM bookmarks b"
+    if need_job:
+        sql += _LATEST_JOB_JOIN
     if tag_id is not None:
         sql += " JOIN bookmark_tags bt ON bt.bookmark_id = b.id"
         where.append("bt.tag_id = ?")
         params.append(tag_id)
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY b.created_at DESC LIMIT ? OFFSET ?"
+    order = BOOKMARK_SORTS.get(sort or DEFAULT_BOOKMARK_SORT, BOOKMARK_SORTS[DEFAULT_BOOKMARK_SORT])
+    sql += f" ORDER BY {order} LIMIT ? OFFSET ?"
     params.extend([limit, offset])
     with conn_ctx(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
@@ -752,6 +891,89 @@ def list_bookmarks(
         for b in bookmarks:
             b["tags"] = tag_map.get(b["id"], [])
     return bookmarks
+
+
+def count_bookmarks_filtered(
+    db_path: Path,
+    *,
+    list_id: int | None = None,
+    type: str | None = None,
+    tag_id: int | None = None,
+    search: str | None = None,
+    status: str | None = None,
+    method: str | None = None,
+    source_domain: str | None = None,
+    storage: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    size_min: int | None = None,
+    size_max: int | None = None,
+) -> int:
+    """筛选后的书签总数（与 list_bookmarks 的筛选条件完全一致）。
+
+    用于前端显示「显示 N 条 / 共 M 条」——列表接口有 limit 上限，
+    只看列表长度会误以为那就是全部。
+    """
+    where, params, need_job = _bookmark_filters(
+        list_id=list_id,
+        type=type,
+        tag_id=tag_id,
+        search=search,
+        method=method,
+        source_domain=source_domain,
+        storage=storage,
+        date_from=date_from,
+        date_to=date_to,
+        size_min=size_min,
+        size_max=size_max,
+        status=status,
+    )
+    sql = "SELECT COUNT(*) FROM bookmarks b"
+    if need_job:
+        sql += _LATEST_JOB_JOIN
+    if tag_id is not None:
+        sql += " JOIN bookmark_tags bt ON bt.bookmark_id = b.id"
+        where.append("bt.tag_id = ?")
+        params.append(tag_id)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    with conn_ctx(db_path) as conn:
+        return conn.execute(sql, params).fetchone()[0]
+
+
+def bookmark_facets(db_path: Path) -> dict:
+    """返回筛选器的可选项（来源域名 / 解析方法 / 类型 / 日期范围 / 体积范围）。
+
+    前端据此渲染下拉选项，避免把整个列表拉回来自己统计。
+    """
+    with conn_ctx(db_path) as conn:
+        domains = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT source_domain FROM bookmarks "
+                "WHERE source_domain IS NOT NULL AND source_domain != '' ORDER BY source_domain"
+            )
+        ]
+        methods = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT method FROM bookmarks WHERE method IS NOT NULL AND method != '' ORDER BY method"
+            )
+        ]
+        types = [r[0] for r in conn.execute("SELECT DISTINCT type FROM bookmarks ORDER BY type")]
+        rng = conn.execute(
+            "SELECT MIN(substr(created_at, 1, 10)), MAX(substr(created_at, 1, 10)), "
+            "MIN(content_size), MAX(content_size) FROM bookmarks"
+        ).fetchone()
+    return {
+        "source_domains": domains,
+        "methods": methods,
+        "types": types,
+        "date_min": rng[0],
+        "date_max": rng[1],
+        "size_min": rng[2],
+        "size_max": rng[3],
+    }
 
 
 def _tags_for_bookmarks(db_path: Path, bookmark_ids: list[int]) -> dict[int, list[dict]]:
@@ -806,6 +1028,13 @@ def count_status_breakdown(
     list_id: int | None = None,
     tag_id: int | None = None,
     search: str | None = None,
+    method: str | None = None,
+    source_domain: str | None = None,
+    storage: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    size_min: int | None = None,
+    size_max: int | None = None,
 ) -> dict[str, int]:
     """按「下载状态」统计 video/gallery 书签数。
 
@@ -821,19 +1050,23 @@ def count_status_breakdown(
               "media_total": N, "total": N}
 
     ``media_total`` 是视频+图集总数（不含 link/note/image），``total`` 是同 filter 下全部书签数。
+
+    筛选条件与 ``list_bookmarks`` 共用 ``_bookmark_filters``，保证「列表条数」
+    与「状态统计数字」始终一致。
     """
-    where: list[str] = []
-    params: list = []
-    if list_id is not None:
-        where.append("b.list_id = ?")
-        params.append(list_id)
-    if type:
-        where.append("b.type = ?")
-        params.append(type)
-    if search:
-        where.append("(b.title LIKE ? OR b.description LIKE ? OR b.url LIKE ?)")
-        like = f"%{search}%"
-        params.extend([like, like, like])
+    where, params, _need_job = _bookmark_filters(
+        list_id=list_id,
+        type=type,
+        tag_id=tag_id,
+        search=search,
+        method=method,
+        source_domain=source_domain,
+        storage=storage,
+        date_from=date_from,
+        date_to=date_to,
+        size_min=size_min,
+        size_max=size_max,
+    )
 
     base_sql = "SELECT b.id, b.type, b.oss_url, b.content_path, b.local_released FROM bookmarks b"
     if tag_id is not None:

@@ -5,8 +5,30 @@ import TopBar from '../components/TopBar.jsx'
 import BookmarkCard from '../components/BookmarkCard.jsx'
 import BookmarkDetail from '../components/BookmarkDetail.jsx'
 import AddBookmarkModal from '../components/AddBookmarkModal.jsx'
+import FilterBar, { filtersToParams } from '../components/FilterBar.jsx'
 import { showToast } from '../components/Toaster.jsx'
 import { useSidebar } from '../contexts/SidebarContext.jsx'
+
+const SORT_KEY = 'dc-bookmark-sort'
+const FILTERS_KEY = 'dc-bookmark-filters'
+
+function loadSort() {
+  try {
+    const v = localStorage.getItem(SORT_KEY)
+    return v || 'created_desc'
+  } catch {
+    return 'created_desc'
+  }
+}
+
+function loadFilters() {
+  try {
+    const v = localStorage.getItem(FILTERS_KEY)
+    return v ? JSON.parse(v) : {}
+  } catch {
+    return {}
+  }
+}
 
 export default function HomePage() {
   const { counts, lists, tags, config, current, setCurrent, refreshMeta, createList, statusCounts, statusCountsType } = useSidebar()
@@ -18,11 +40,24 @@ export default function HomePage() {
   const [showAdd, setShowAdd] = useState(false)
   const [loading, setLoading] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [sort, setSort] = useState(loadSort)
+  const [filters, setFilters] = useState(loadFilters)
+  const [facets, setFacets] = useState(null)
+  const [total, setTotal] = useState(null)
 
   // 视图切换持久化
   useEffect(() => { localStorage.setItem('dc-view', view) }, [view])
+  useEffect(() => { localStorage.setItem(SORT_KEY, sort) }, [sort])
+  useEffect(() => {
+    try { localStorage.setItem(FILTERS_KEY, JSON.stringify(filters)) } catch {}
+  }, [filters])
 
-  // 加载书签（filter 变化时）
+  // 筛选可选项（来源域名 / 解析方法…）
+  useEffect(() => {
+    api.bookmarkFacets().then(setFacets).catch(() => {})
+  }, [])
+
+  // 加载书签（filter / sort 变化时）
   const refreshBookmarks = useCallback(async () => {
     setLoading(true)
     try {
@@ -31,15 +66,22 @@ export default function HomePage() {
       if (current.kind === 'list') params.list_id = current.value
       if (current.kind === 'tag') params.tag_id = current.value
       if (current.kind === 'type' && current.status) params.status = current.status
+      // 工具栏筛选（排序/状态/位置/时间/体积/方式/来源）
+      Object.assign(params, filtersToParams(filters))
+      params.sort = sort
       // 状态过滤可能结果集很大，限制为 500 条（多数场景够用）
-      const list = await api.listBookmarks({ ...params, limit: 500 })
+      const [list, cnt] = await Promise.all([
+        api.listBookmarks({ ...params, limit: 500 }),
+        api.countBookmarks(params).catch(() => null),
+      ])
       setBookmarks(list)
+      setTotal(cnt ? cnt.total : null)
     } catch (e) {
       showToast(e.message, 'error')
     } finally {
       setLoading(false)
     }
-  }, [current, search])
+  }, [current, search, filters, sort])
 
   useEffect(() => { refreshBookmarks() }, [refreshBookmarks])
 
@@ -153,6 +195,16 @@ export default function HomePage() {
           <h1>{headingText}</h1>
           <span className="count">{bookmarks.length} 条</span>
         </div>
+
+        <FilterBar
+          sort={sort}
+          onSortChange={setSort}
+          filters={filters}
+          onFiltersChange={setFilters}
+          facets={facets}
+          total={total}
+          shown={bookmarks.length}
+        />
 
         {loading && bookmarks.length === 0 ? (
           <div className="empty"><div className="icon">⏳</div>加载中...</div>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from typing import Annotated
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -15,42 +16,125 @@ from ..schemas import BookmarkIn, BookmarkPatch, BookmarkView, bookmark_view
 
 router = APIRouter(prefix="/api/bookmarks", tags=["bookmarks"])
 
+#: 排序方式（白名单，非法值直接 422）
+SORT_VALUES = list(database.BOOKMARK_SORTS.keys())
+STATUS_VALUES = ["cloud", "local", "downloading", "failed", "pending"]
+STORAGE_VALUES = ["cloud", "local", "none"]
+
+
+def _filter_params(
+    list_id: int | None,
+    type: str | None,
+    tag_id: int | None,
+    search: str | None,
+    status: str | None,
+    method: str | None,
+    source_domain: str | None,
+    storage: str | None,
+    date_from: str | None,
+    date_to: str | None,
+    size_min: int | None,
+    size_max: int | None,
+) -> dict:
+    """把 query 参数整理成 database.list_bookmarks 的 kwargs（去掉 None）。"""
+    raw = {
+        "list_id": list_id,
+        "type": type,
+        "tag_id": tag_id,
+        "search": search,
+        "status": status,
+        "method": method,
+        "source_domain": source_domain,
+        "storage": storage,
+        "date_from": date_from,
+        "date_to": date_to,
+        "size_min": size_min,
+        "size_max": size_max,
+    }
+    return {k: v for k, v in raw.items() if v is not None and v != ""}
+
 
 @router.get("", response_model=list[BookmarkView])
 def list_bookmarks_endpoint(
-    list_id: int | None = None,
-    type: str | None = None,
-    tag_id: int | None = None,
-    search: str | None = None,
-    status: str | None = Query(
-        None,
-        description="按下载状态过滤：cloud / local / downloading / failed / pending；仅对 video/gallery 生效",
-    ),
-    limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    list_id: Annotated[int | None, Query()] = None,
+    type: Annotated[str | None, Query(description="类型；支持逗号分隔多选，如 video,gallery")] = None,
+    tag_id: Annotated[int | None, Query()] = None,
+    search: Annotated[str | None, Query()] = None,
+    status: Annotated[
+        str | None,
+        Query(
+            pattern="^(cloud|local|downloading|failed|pending)$",
+            description="按下载状态过滤：cloud / local / downloading / failed / pending；仅对 video/gallery 生效",
+        ),
+    ] = None,
+    sort: Annotated[
+        str,
+        Query(
+            pattern="^(created_desc|created_asc|updated_desc|updated_asc|title_asc|title_desc|size_desc|size_asc)$",
+            description="排序方式：created_desc/created_asc/updated_desc/updated_asc/title_asc/title_desc/size_desc/size_asc",
+        ),
+    ] = database.DEFAULT_BOOKMARK_SORT,
+    method: Annotated[str | None, Query(description="解析方法，如 jiji262 / tikhub")] = None,
+    source_domain: Annotated[str | None, Query(description="来源域名，如 douyin.com")] = None,
+    storage: Annotated[
+        str | None,
+        Query(
+            pattern="^(cloud|local|none)$",
+            description="存储位置：cloud=已上云 / local=仅本地有文件 / none=都还没有",
+        ),
+    ] = None,
+    date_from: Annotated[str | None, Query(description="创建时间起（YYYY-MM-DD）")] = None,
+    date_to: Annotated[str | None, Query(description="创建时间止（YYYY-MM-DD）")] = None,
+    size_min: Annotated[int | None, Query(ge=0, description="文件体积下限（字节）")] = None,
+    size_max: Annotated[int | None, Query(ge=0, description="文件体积上限（字节）")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
     _user: dict = Depends(auth.get_current_user),
 ) -> list[BookmarkView]:
     rows = database.list_bookmarks(
         DB_PATH,
-        list_id=list_id,
-        type=type,
-        tag_id=tag_id,
-        search=search,
+        sort=sort,
         limit=limit,
         offset=offset,
+        **_filter_params(
+            list_id, type, tag_id, search, status, method,
+            source_domain, storage, date_from, date_to, size_min, size_max,
+        ),
     )
-    if status:
-        # 只对 video/gallery 生效；其他 type 一律不过滤
-        rows = [r for r in rows if r.get("type") in ("video", "gallery")]
-        # 收集需要查 job 的 bookmark_id
-        ids = [r["id"] for r in rows]
-        if ids:
-            # 拿到每个 bookmark_id 最新一条 download job 的 status
-            latest_job = database.latest_download_job_status(DB_PATH, ids)
-            rows = [r for r in rows if _classify_status(r, latest_job.get(r["id"])) == status]
-        else:
-            rows = []
     return [bookmark_view(r) for r in rows]
+
+
+@router.get("/count")
+def count_bookmarks_endpoint(
+    list_id: Annotated[int | None, Query()] = None,
+    type: Annotated[str | None, Query()] = None,
+    tag_id: Annotated[int | None, Query()] = None,
+    search: Annotated[str | None, Query()] = None,
+    status: Annotated[str | None, Query(pattern="^(cloud|local|downloading|failed|pending)$")] = None,
+    method: Annotated[str | None, Query()] = None,
+    source_domain: Annotated[str | None, Query()] = None,
+    storage: Annotated[str | None, Query(pattern="^(cloud|local|none)$")] = None,
+    date_from: Annotated[str | None, Query()] = None,
+    date_to: Annotated[str | None, Query()] = None,
+    size_min: Annotated[int | None, Query(ge=0)] = None,
+    size_max: Annotated[int | None, Query(ge=0)] = None,
+    _user: dict = Depends(auth.get_current_user),
+) -> dict:
+    """当前筛选条件下的书签总数（列表接口有 limit，用它显示「共 N 条」）。"""
+    total = database.count_bookmarks_filtered(
+        DB_PATH,
+        **_filter_params(
+            list_id, type, tag_id, search, status, method,
+            source_domain, storage, date_from, date_to, size_min, size_max,
+        ),
+    )
+    return {"total": total}
+
+
+@router.get("/facets")
+def bookmark_facets_endpoint(_user: dict = Depends(auth.get_current_user)) -> dict:
+    """筛选器可选项：来源域名 / 解析方法 / 类型 / 日期与体积范围。"""
+    return database.bookmark_facets(DB_PATH)
 
 
 def _classify_status(bookmark: dict, last_job_status: str | None) -> str:
@@ -83,10 +167,17 @@ def bookmark_stats(_user: dict = Depends(auth.get_current_user)) -> dict:
 
 @router.get("/status-counts")
 def status_counts(
-    type: str | None = None,
-    list_id: int | None = None,
-    tag_id: int | None = None,
-    search: str | None = None,
+    type: Annotated[str | None, Query()] = None,
+    list_id: Annotated[int | None, Query()] = None,
+    tag_id: Annotated[int | None, Query()] = None,
+    search: Annotated[str | None, Query()] = None,
+    method: Annotated[str | None, Query()] = None,
+    source_domain: Annotated[str | None, Query()] = None,
+    storage: Annotated[str | None, Query(pattern="^(cloud|local|none)$")] = None,
+    date_from: Annotated[str | None, Query()] = None,
+    date_to: Annotated[str | None, Query()] = None,
+    size_min: Annotated[int | None, Query(ge=0)] = None,
+    size_max: Annotated[int | None, Query(ge=0)] = None,
     _user: dict = Depends(auth.get_current_user),
 ) -> dict:
     """按「下载状态」统计（与 list_bookmarks 的 filter 对齐）。
@@ -106,6 +197,13 @@ def status_counts(
         list_id=list_id,
         tag_id=tag_id,
         search=search,
+        method=method,
+        source_domain=source_domain,
+        storage=storage,
+        date_from=date_from,
+        date_to=date_to,
+        size_min=size_min,
+        size_max=size_max,
     )
 
 
