@@ -30,7 +30,21 @@ async function request(path, opts = {}) {
     let msg = res.statusText
     try {
       const data = await res.json()
-      msg = data.detail || data.error || JSON.stringify(data)
+      if (Array.isArray(data.detail)) {
+        // Pydantic 422 验证错误：detail 是 [{loc, msg, type}, ...] 数组
+        msg = data.detail
+          .map(e => {
+            const field = (e.loc || []).filter(l => l !== 'body').join('.')
+            return field ? `${field}: ${e.msg}` : e.msg
+          })
+          .join('; ')
+      } else if (typeof data.detail === 'string') {
+        msg = data.detail
+      } else if (data.error) {
+        msg = data.error
+      } else {
+        msg = JSON.stringify(data)
+      }
     } catch {}
     throw new Error(msg || `${res.status} ${res.statusText}`)
   }
@@ -60,8 +74,16 @@ export const api = {
   patchBookmark: (id, body) => request(`/api/bookmarks/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteBookmark: (id) => request(`/api/bookmarks/${id}`, { method: 'DELETE' }),
   bookmarkStats: () => request('/api/bookmarks/stats'),
+  statusCounts: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''))
+    return request('/api/bookmarks/status-counts?' + q.toString())
+  },
   fetchMetadata: (url) => request(`/api/bookmarks/fetch_metadata?url=${encodeURIComponent(url)}`, { method: 'POST' }),
   redownload: (id) => request(`/api/bookmarks/${id}/redownload`, { method: 'POST' }),
+  getOssUrl: (id, expiresIn) => {
+    const params = expiresIn ? `?expires_in=${expiresIn}` : ''
+    return request(`/api/bookmarks/${id}/oss-url${params}`)
+  },
 
   // lists
   listLists: () => request('/api/lists'),
@@ -80,7 +102,24 @@ export const api = {
   },
   getJobLogs: (id) => request(`/api/jobs/${id}/logs`),
   retryJob: (id) => request(`/api/jobs/${id}/retry`, { method: 'POST' }),
+  retryAllFailedDownloads: () => request('/api/jobs/retry-failed', { method: 'POST' }),
+  enqueueUndownloaded: () => request('/api/jobs/enqueue-undownloaded', { method: 'POST' }),
+  cancelAllPending: (kind) => {
+    const q = kind ? `?kind=${encodeURIComponent(kind)}` : ''
+    return request(`/api/jobs/cancel-pending${q}`, { method: 'POST' })
+  },
+  clearFailedJobs: (kind) => {
+    const q = kind ? `?kind=${encodeURIComponent(kind)}` : ''
+    return request(`/api/jobs/clear-failed${q}`, { method: 'POST' })
+  },
   deleteJob: (id) => request(`/api/jobs/${id}`, { method: 'DELETE' }),
+
+  // 全局设置（下载方式等）
+  getDownloadMethod: () => request('/api/settings/download-method'),
+  setDownloadMethod: (method) => request('/api/settings/download-method', {
+    method: 'PUT',
+    body: JSON.stringify({ method }),
+  }),
 
   // OSS 设置页
   getOssSettings: () => request('/api/settings/oss'),
@@ -114,8 +153,24 @@ export const api = {
   listBackups: () => request('/api/backups'),
   runBackup: () => request('/api/backups/run', { method: 'POST' }),
   restoreBackup: (key) => request('/api/backups/restore?key=' + encodeURIComponent(key), { method: 'POST' }),
+
+  // M7: 收藏同步 (TikHub fetch_user_collection_videos)
+  collectionStatus: () => request('/api/collection/status'),
+  listCollectionCookies: () => request('/api/collection/cookies'),
+  createCollectionCookie: (body) => request('/api/collection/cookies', { method: 'POST', body: JSON.stringify(body) }),
+  updateCollectionCookie: (id, body) => request(`/api/collection/cookies/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteCollectionCookie: (id) => request(`/api/collection/cookies/${id}`, { method: 'DELETE' }),
+  triggerCollectionSync: (body) => request('/api/collection/sync', { method: 'POST', body: JSON.stringify(body) }),
+  listCollectionSyncRuns: (limit = 50) => request(`/api/collection/sync/runs?limit=${limit}`),
+  getCollectionSyncRun: (id) => request(`/api/collection/sync/runs/${id}`),
+  stopCollectionSyncRun: (id) => request(`/api/collection/sync/stop/${id}`, { method: 'POST' }),
 }
 
 export function fileUrl(bookmarkId) {
   return `/api/files/${bookmarkId}`
+}
+
+/** gallery 类型书签的第 N 张图（0=封面）。n = audio/gallery 以外是 video/原行为。*/
+export function fileMediaUrl(bookmarkId, index = 0) {
+  return `/api/files/${bookmarkId}/media/${index}`
 }

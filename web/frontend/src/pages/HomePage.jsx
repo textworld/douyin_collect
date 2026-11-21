@@ -9,7 +9,7 @@ import { showToast } from '../components/Toaster.jsx'
 import { useSidebar } from '../contexts/SidebarContext.jsx'
 
 export default function HomePage() {
-  const { counts, lists, tags, config, current, setCurrent, refreshMeta, createList } = useSidebar()
+  const { counts, lists, tags, config, current, setCurrent, refreshMeta, createList, statusCounts, statusCountsType } = useSidebar()
   const [search, setSearch] = useState('')
   const [bookmarks, setBookmarks] = useState([])
   const [jobs, setJobs] = useState([])
@@ -30,7 +30,9 @@ export default function HomePage() {
       if (current.kind === 'type') params.type = current.value
       if (current.kind === 'list') params.list_id = current.value
       if (current.kind === 'tag') params.tag_id = current.value
-      const list = await api.listBookmarks(params)
+      if (current.kind === 'type' && current.status) params.status = current.status
+      // 状态过滤可能结果集很大，限制为 500 条（多数场景够用）
+      const list = await api.listBookmarks({ ...params, limit: 500 })
       setBookmarks(list)
     } catch (e) {
       showToast(e.message, 'error')
@@ -43,7 +45,17 @@ export default function HomePage() {
 
   // 轮询 jobs
   useEffect(() => {
-    const tick = () => api.listJobs().then(setJobs).catch(() => {})
+    const tick = () => api.listJobs()
+      .then((data) => {
+        // 后端响应: {jobs: [...], counts: {...}}
+        // 只取 jobs 数组，避免 setJobs({jobs, counts}) 误导后续 for-of 迭代
+        if (data && Array.isArray(data.jobs)) {
+          setJobs(data.jobs)
+        } else if (Array.isArray(data)) {
+          setJobs(data)
+        }
+      })
+      .catch(() => {})
     tick()
     const id = setInterval(tick, 1500)
     return () => clearInterval(id)
@@ -80,12 +92,19 @@ export default function HomePage() {
   }
 
   // 当前 filter 标题
+  const STATUS_LABEL_FULL = {
+    cloud: '已上云', local: '已下载', downloading: '下载中', failed: '下载失败', pending: '待下载',
+  }
   const headingText = useMemo(() => {
     if (search) return `搜索：${search}`
     if (current.kind === 'all') return '全部'
-    if (current.kind === 'type') return ({
-      link: '链接', video: '视频', note: '笔记', image: '图片',
-    })[current.value] || current.value
+    if (current.kind === 'type') {
+      const typeName = ({
+        link: '链接', video: '视频', note: '笔记', image: '图片', gallery: '图集',
+      })[current.value] || current.value
+      if (current.status) return `${typeName} · ${STATUS_LABEL_FULL[current.status] || current.status}`
+      return typeName
+    }
     if (current.kind === 'list') {
       const l = lists.find(x => x.id === current.value)
       return l ? `${l.icon} ${l.name}` : '列表'
@@ -110,6 +129,8 @@ export default function HomePage() {
         current={current}
         onSelect={setCurrent}
         counts={counts}
+        statusCounts={statusCounts}
+        statusCountsType={statusCountsType}
         lists={lists}
         tags={tags}
         onCreateList={createList}
@@ -166,6 +187,7 @@ export default function HomePage() {
       {active && (
         <BookmarkDetail
           bookmark={active}
+          job={jobMap[active.id]}
           onClose={() => setActive(null)}
           onChange={(b) => { setActive(b); refreshBookmarks(); refreshMeta() }}
           onDelete={() => { setActive(null); refreshBookmarks(); refreshMeta() }}
@@ -191,12 +213,36 @@ function ListView({ bookmarks, onClick, jobMap }) {
       {bookmarks.map(b => {
         const job = jobMap[b.id]
         const progress = job && (job.status === 'running' || job.status === 'pending') ? job.progress : null
+        const isMedia = b.type === 'video' || b.type === 'gallery'
+        const hasContent = !!(b.content_path || b.oss_url)
+        // 状态文字：右上角 status pill
+        let statusLabel = null, statusClass = ''
+        if (isMedia) {
+          if (job && (job.status === 'running' || job.status === 'pending')) {
+            statusLabel = job.status === 'pending' ? '⏳ 等待中' : `⏳ 下载中 ${Math.round(job.progress || 0)}%`
+            statusClass = 'status-downloading'
+          } else if (job && job.status === 'failed') {
+            statusLabel = '✕ 下载失败'
+            statusClass = 'status-failed'
+          } else if (hasContent) {
+            if (b.local_released) {
+              statusLabel = '☁️ 已上云'
+              statusClass = 'status-cloud'
+            } else {
+              statusLabel = '📥 已下载'
+              statusClass = 'status-local'
+            }
+          } else {
+            statusLabel = '⏳ 待下载'
+            statusClass = 'status-pending'
+          }
+        }
         return (
           <div key={b.id} className="list-row" onClick={() => onClick(b)}>
             <div className="thumb-sm">
               {b.image_url ? <img src={b.image_url} alt="" /> :
                 <span style={{ fontSize: 18 }}>
-                  {b.type === 'video' ? '🎬' : b.type === 'note' ? '📝' : b.type === 'image' ? '🖼️' : '🔗'}
+                  {b.type === 'video' ? '🎬' : b.type === 'note' ? '📝' : b.type === 'image' ? '🖼️' : b.type === 'gallery' ? '🖼️' : '🔗'}
                 </span>}
             </div>
             <div className="meta">
@@ -212,6 +258,11 @@ function ListView({ bookmarks, onClick, jobMap }) {
               )}
             </div>
             <div className="right">
+              {statusLabel && (
+                <span className={'status-badge status-badge-sm ' + statusClass} title={statusLabel}>
+                  {statusLabel}
+                </span>
+              )}
               <span>{new Date(b.created_at).toLocaleDateString()}</span>
               {b.content_size && <span>{Math.round(b.content_size / 1024 / 1024 * 10) / 10} MB</span>}
             </div>

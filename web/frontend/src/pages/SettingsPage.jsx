@@ -4,9 +4,10 @@ import { api } from "../api.js";
 import { useAuth } from "../contexts/AuthContext.jsx";
 import { showToast } from "../components/Toaster.jsx";
 import OssSettingsPage from "./OssSettingsPage.jsx";
+import CollectionSettingsPage from "./CollectionSettingsPage.jsx";
 
 // 合法 tab 列表
-const VALID_TABS = new Set(["tokens", "agents", "backups", "oss"]);
+const VALID_TABS = new Set(["tokens", "agents", "backups", "oss", "collection", "download"]);
 const DEFAULT_TAB = "tokens";
 
 function extractTabFromParam(param) {
@@ -30,7 +31,112 @@ export default function SettingsPage() {
   if (tab === "agents") return <AgentsTab />;
   if (tab === "backups") return <BackupsTab />;
   if (tab === "oss") return <OssSettingsTab />;
+  if (tab === "collection") return <CollectionSettingsTab />;
+  if (tab === "download") return <DownloadTab />;
   return null;
+}
+
+// ─── Collection Tab ────────────────────────────────────
+function CollectionSettingsTab() {
+  return <CollectionSettingsPage />
+}
+
+// ─── Download Tab（视频下载方式全局设置）────────────────
+function DownloadTab() {
+  const [method, setMethod] = useState('jiji262')
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let mounted = true
+    ;(async () => {
+      try {
+        setLoading(true)
+        const dm = await api.getDownloadMethod()
+        if (mounted && dm && dm.method) setMethod(dm.method)
+      } catch (e) {
+        showToast(`读取下载方式失败：${e.message}`, 'error')
+      } finally {
+        if (mounted) setLoading(false)
+      }
+    })()
+    return () => { mounted = false }
+  }, [])
+
+  const handleChange = async (next) => {
+    if (next === method || saving) return
+    const prev = method
+    setMethod(next)  // 乐观更新
+    setSaving(true)
+    try {
+      await api.setDownloadMethod(next)
+      showToast(`已切换到 ${next}（agent 下次任务生效）`, 'ok')
+    } catch (e) {
+      setMethod(prev)  // 回滚
+      showToast(`保存失败：${e.message}`, 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="settings-tab-content">
+      <section className="settings-section">
+        <h3>视频下载方式</h3>
+        <p className="muted" style={{ fontSize: 12, marginBottom: 12 }}>
+          全局设置，所有 agent 在每次拉任务之前都会拉一次这个值（不缓存）。
+          改了之后下一次任务立即生效，不用重启 agent。
+        </p>
+        {loading ? (
+          <div className="muted">读取中…</div>
+        ) : (
+          <div className="form-row">
+            <label>下载方式</label>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <label style={{ flex: 1, minWidth: 220, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="download-method"
+                  value="jiji262"
+                  checked={method === 'jiji262'}
+                  disabled={saving}
+                  onChange={() => handleChange('jiji262')}
+                />
+                <span>
+                  <strong>jiji262</strong>{' '}
+                  <span className="muted" style={{ fontSize: 12 }}>（推荐：浏览器签名，对限流鲁棒）</span>
+                </span>
+              </label>
+              <label style={{ flex: 1, minWidth: 220, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="download-method"
+                  value="tikhub"
+                  checked={method === 'tikhub'}
+                  disabled={saving}
+                  onChange={() => handleChange('tikhub')}
+                />
+                <span>
+                  <strong>TikHub</strong>{' '}
+                  <span className="muted" style={{ fontSize: 12 }}>（HTTP API，简单但可能被限流）</span>
+                </span>
+              </label>
+            </div>
+            {saving && (
+              <span className="muted" style={{ fontSize: 12, marginLeft: 8 }}>保存中…</span>
+            )}
+          </div>
+        )}
+        <div className="muted" style={{ fontSize: 12, marginTop: 12, lineHeight: 1.6 }}>
+          <strong>说明：</strong>
+          <ul style={{ marginTop: 4, paddingLeft: 20 }}>
+            <li><strong>jiji262</strong>：调用 jiji262/douyin-downloader CLI 走 Playwright 浏览器路径，能绕过抖音的 ArgusSecurityPlugin 风控。需要登录态 cookies（见 collection 页）。</li>
+            <li><strong>TikHub</strong>：直接 HTTP 调 TikHub API 拿视频 URL，简单快速，但高频调用容易被限流（HTTP 400/403）。</li>
+          </ul>
+        </div>
+      </section>
+    </div>
+  )
 }
 
 // ─── OSS Tab ─────────────────────────────────────────────
@@ -356,10 +462,12 @@ python3 -m agents.agent --server ...`}
           {agents.map(a => (
             <div key={a.id} className="monitor-row agent-row">
               <div className="monitor-row-main">
-                <span className="monitor-row-icon">🤖</span>
+                <span className="monitor-row-icon">{a.online ? '🟢' : '🔴'}</span>
                 <span className="monitor-row-kind">{a.name}</span>
                 <code className="token-scope-chip">{a.id}</code>
-                <span className="monitor-row-time muted">心跳 {a.last_seen}</span>
+                <span className={"monitor-row-time " + (a.online ? 'ok' : 'muted')}>
+                  {a.online ? '在线' : '离线'} · 心跳 {a.last_seen}
+                </span>
                 <span className="monitor-row-time muted">注册 {a.created_at}</span>
               </div>
               <div className="monitor-row-actions">

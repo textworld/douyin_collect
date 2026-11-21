@@ -71,6 +71,20 @@ function SettingsTabs() {
         background: isActive ? 'var(--bg-card)' : 'transparent',
         boxShadow: isActive ? 'var(--shadow)' : 'none',
       })}>☁️ OSS</NavLink>
+      <NavLink to="/settings/collection" style={({ isActive }) => ({
+        padding: '6px 14px', borderRadius: 4,
+        fontSize: 13, fontWeight: 500, textDecoration: 'none',
+        color: isActive ? 'var(--text)' : 'var(--text-dim)',
+        background: isActive ? 'var(--bg-card)' : 'transparent',
+        boxShadow: isActive ? 'var(--shadow)' : 'none',
+      })}>⭐ 收藏同步</NavLink>
+      <NavLink to="/settings/download" style={({ isActive }) => ({
+        padding: '6px 14px', borderRadius: 4,
+        fontSize: 13, fontWeight: 500, textDecoration: 'none',
+        color: isActive ? 'var(--text)' : 'var(--text-dim)',
+        background: isActive ? 'var(--bg-card)' : 'transparent',
+        boxShadow: isActive ? 'var(--shadow)' : 'none',
+      })}>🎬 下载</NavLink>
     </div>
   )
 }

@@ -334,6 +334,21 @@ a:hover { text-decoration: underline; }
   color: var(--accent);
 }
 
+/* Sidebar 里的状态项：用紧凑 badge 替代原 .icon */
+.sidebar .item.status-item .status-badge {
+  position: static;
+  min-width: 44px;
+  height: 22px;
+  padding: 0 6px;
+  justify-content: center;
+  font-size: 11px;
+  letter-spacing: 0;
+}
+.sidebar .item.status-item .label { flex: 1; }
+.sidebar .item.status-item.active {
+  background: var(--accent-soft);
+}
+
 .sidebar .footer {
   padding: 12px;
   border-top: 1px solid var(--border);
@@ -520,6 +535,61 @@ a:hover { text-decoration: underline; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ─── 下载状态 badge ──────────────────────────────────── */
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-weight: 500;
+  background: rgba(0,0,0,0.6);
+  color: white;
+  backdrop-filter: blur(4px);
+  white-space: nowrap;
+}
+.card .thumb .status-badge {
+  position: absolute;
+  top: 38px;             /* type-badge 下方 */
+  right: 8px;
+}
+.status-cloud {
+  background: rgba(34, 197, 94, 0.85);   /* 绿：已上云 */
+}
+.status-local {
+  background: rgba(59, 130, 246, 0.85);  /* 蓝：本地 */
+}
+.status-downloading {
+  background: rgba(234, 179, 8, 0.9);    /* 黄：下载中 */
+  color: #1f2937;
+  animation: status-pulse 1.6s ease-in-out infinite;
+}
+.status-failed {
+  background: rgba(239, 68, 68, 0.9);    /* 红：失败 */
+}
+.status-pending {
+  background: rgba(107, 114, 128, 0.85); /* 灰：待下载 */
+}
+@keyframes status-pulse {
+  0%, 100% { opacity: 0.85; }
+  50%      { opacity: 1.0; }
+}
+
+/* ListView 里的状态 badge：右上角列表行 */
+.list-row .status-badge-sm {
+  font-size: 10.5px;
+  padding: 2px 6px;
+}
+
+/* 详情页 header 里的状态 badge */
+.detail-panel header .detail-header-badge {
+  font-size: 12px;
+  padding: 3px 10px;
+  margin-left: 12px;
+  flex-shrink: 0;
 }
 
 .card .body {
@@ -942,6 +1012,69 @@ a:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   /* 不设背景/边框/高度 → 跟其他受保护页一样的留白逻辑 */
+}
+
+/* ─── M7: 收藏同步页 / 通用 settings section 样式 ───── */
+.settings-section {
+  margin-top: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-section h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-section h4 {
+  margin: 0 0 12px 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.card-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.btn-sm {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.btn-sm:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--text-dim);
+}
+.btn-sm.danger {
+  color: var(--err);
+  border-color: rgba(255, 77, 79, 0.3);
+}
+.btn-sm.danger:hover:not(:disabled) {
+  background: rgba(255, 77, 79, 0.12);
+}
+.btn-sm:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .settings-page > header {
@@ -1472,6 +1605,95 @@ a:hover { text-decoration: underline; }
   border-color: var(--accent);
   color: #fff;
 }
+.monitor-chip.bulk-retry {
+  margin-left: auto;        /* 靠右 */
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--bg);
+}
+.monitor-chip.bulk-retry:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+.monitor-chip.bulk-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* 「一键重试所有失败」按钮（详情页 / 弹窗用 .btn.bulk-retry） */
+.btn.bulk-retry {
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  background: transparent;
+}
+.btn.bulk-retry:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+}
+.btn.bulk-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* 「一键清空失败」按钮（危险操作） */
+.monitor-chip.bulk-clear {
+  border-color: var(--err, #c33);
+  color: var(--err, #c33);
+  background: var(--bg);
+}
+.monitor-chip.bulk-clear:hover:not(:disabled) {
+  background: var(--err, #c33);
+  color: #fff;
+}
+.monitor-chip.bulk-clear:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.btn.bulk-clear {
+  border: 1px solid var(--err, #c33);
+  color: var(--err, #c33);
+  background: transparent;
+}
+.btn.bulk-clear:hover:not(:disabled) {
+  background: var(--err, #c33);
+  color: #fff;
+}
+.btn.bulk-clear:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* 「一键下载所有待下载」按钮（强调主要动作） */
+.monitor-chip.bulk-enqueue {
+  border-color: var(--primary, #4a90e2);
+  color: var(--primary, #4a90e2);
+  background: var(--bg);
+}
+.monitor-chip.bulk-enqueue:hover:not(:disabled) {
+  background: var(--primary, #4a90e2);
+  color: #fff;
+}
+.monitor-chip.bulk-enqueue:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* 「取消所有等待」按钮（橙色警告动作） */
+.monitor-chip.bulk-cancel {
+  border-color: #d97706;
+  color: #d97706;
+  background: var(--bg);
+}
+.monitor-chip.bulk-cancel:hover:not(:disabled) {
+  background: #d97706;
+  color: #fff;
+}
+.monitor-chip.bulk-cancel:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+  cursor: default;
+}
 
 /* ─── Jobs 列表 ────────────────────────────────────────── */
 .monitor-list { display: flex; flex-direction: column; gap: 4px; }
@@ -1584,6 +1806,36 @@ a:hover { text-decoration: underline; }
 .log-line.log-info  .log-level { color: var(--text-dim); background: var(--bg-elevated); }
 .log-line.log-warn  .log-level { color: var(--warn); background: rgba(255,176,32,0.15); }
 .log-line.log-error .log-level { color: var(--err); background: rgba(255,77,79,0.15); }
+
+/* ─── 完整错误展开 (traceback + jiji262 输出) ─────────────── */
+.monitor-full-error {
+  margin: 8px 6px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-elevated);
+}
+.monitor-full-error > summary {
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--err);
+  font-weight: 500;
+  user-select: none;
+}
+.monitor-full-error > summary:hover { background: var(--bg-hover); }
+.monitor-full-error > pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 360px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-top: 1px solid var(--border);
+}
 
 /* ─── Agents 页卡片 ────────────────────────────────────────── */
 .agent-list { display: flex; flex-direction: column; gap: 12px; }
@@ -1804,4 +2056,118 @@ a:hover { text-decoration: underline; }
 /* ─── 横屏手机：少一些内边距 ───────────────────────────── */
 @media (max-width: 900px) and (orientation: landscape) {
   .main { padding: 12px 14px; }
+}
+
+/* ─── 图集 / Gallery 阅图器 ───────────────────────────── */
+
+.gallery-viewer {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  margin-bottom: 16px;
+}
+
+.gallery-viewer .gallery-main {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  min-height: 320px;
+  max-height: 70vh;
+}
+
+.gallery-viewer .gallery-img {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.gallery-viewer .gallery-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  border: 0;
+  font-size: 32px;
+  line-height: 1;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s;
+}
+.gallery-viewer .gallery-nav:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.75);
+}
+.gallery-viewer .gallery-nav:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.gallery-viewer .gallery-nav.prev { left: 12px; }
+.gallery-viewer .gallery-nav.next { right: 12px; }
+
+.gallery-viewer .gallery-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 4px 4px;
+  font-size: 12px;
+  color: var(--text-dim);
+  flex-wrap: wrap;
+}
+.gallery-viewer .gallery-counter {
+  font-weight: 600;
+  color: var(--text);
+  font-size: 13px;
+}
+.gallery-viewer .gallery-item-info { flex: 1; }
+
+.gallery-viewer .gallery-thumbs {
+  display: flex;
+  gap: 6px;
+  padding-top: 8px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.gallery-viewer .gallery-thumb {
+  flex: 0 0 auto;
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  border: 2px solid transparent;
+  opacity: 0.6;
+  transition: opacity 0.15s, border-color 0.15s;
+  background: var(--bg-hover);
+}
+.gallery-viewer .gallery-thumb:hover { opacity: 0.9; }
+.gallery-viewer .gallery-thumb.active {
+  opacity: 1;
+  border-color: var(--accent);
+}
+
+/* card 上的图集计数 */
+.card .thumb .gallery-count {
+  position: absolute;
+  bottom: 6px;
+  right: 6px;
+  background: rgba(0, 0, 0, 0.7);
+  color: #fff;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  pointer-events: none;
 }

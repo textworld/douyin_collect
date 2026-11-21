@@ -155,6 +155,7 @@ export default function OssSettingsPage() {
               {settings.enabled && (
                 <p className="muted" style={{ margin: '10px 0 0', fontSize: 13, lineHeight: 1.6 }}>
                   视频下载完成后会自动调用 <code>upload_to_oss()</code> 上传到下方配置的 bucket，并把返回的 URL 存入 <code>bookmarks.oss_url</code>。
+                  上传成功后默认会<strong>删除本地文件</strong>以节省磁盘（<code>DOUYIN_RELEASE_LOCAL_AFTER_OSS=0</code> 可关）。
                 </p>
               )}
             </div>

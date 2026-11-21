@@ -18,6 +18,8 @@ function loadCurrent() {
 
 export function SidebarProvider({ children }) {
   const [counts, setCounts] = useState(EMPTY_COUNTS)
+  const [statusCounts, setStatusCounts] = useState({ cloud: 0, local: 0, downloading: 0, failed: 0, pending: 0, media_total: 0, total: 0 })
+  const [statusCountsType, setStatusCountsType] = useState(null)  // 记录当前 statusCounts 对应的 type
   const [lists, setLists] = useState([])
   const [tags, setTags] = useState([])
   const [config, setConfig] = useState(null)
@@ -26,6 +28,26 @@ export function SidebarProvider({ children }) {
   useEffect(() => {
     try { localStorage.setItem(CURRENT_KEY, JSON.stringify(current)) } catch {}
   }, [current])
+
+  // 当 current.kind=='type' 且 value 是 video/gallery 时，刷新 status counts
+  const refreshStatusCounts = useCallback(async (type) => {
+    if (type !== 'video' && type !== 'gallery') {
+      setStatusCountsType(null)
+      return
+    }
+    try {
+      const r = await api.statusCounts({ type })
+      setStatusCounts(r)
+      setStatusCountsType(type)
+    } catch (e) {
+      console.warn('statusCounts failed', e)
+    }
+  }, [])
+
+  useEffect(() => {
+    const t = (current.kind === 'type') ? current.value : null
+    refreshStatusCounts(t)
+  }, [current.kind, current.value, refreshStatusCounts])
 
   const refreshMeta = useCallback(async () => {
     try {
@@ -39,6 +61,17 @@ export function SidebarProvider({ children }) {
       setLists(ls)
       setTags(tg)
       setConfig(cfg)
+      // status counts 跟 bookmarkStats 是不同维度，单独刷新
+      // 用当前 current.value 决定 type（如果是 video/gallery 才需要）
+      const cur = JSON.parse(localStorage.getItem(CURRENT_KEY) || '{"kind":"all"}')
+      const t = (cur.kind === 'type') ? cur.value : null
+      if (t === 'video' || t === 'gallery') {
+        try {
+          const sc = await api.statusCounts({ type: t })
+          setStatusCounts(sc)
+          setStatusCountsType(t)
+        } catch {}
+      }
     } catch {}
   }, [])
 
@@ -55,7 +88,7 @@ export function SidebarProvider({ children }) {
   }, [refreshMeta])
 
   return (
-    <SidebarContext.Provider value={{ counts, lists, tags, config, current, setCurrent, refreshMeta, createList }}>
+    <SidebarContext.Provider value={{ counts, lists, tags, config, current, setCurrent, refreshMeta, createList, statusCounts, statusCountsType }}>
       {children}
     </SidebarContext.Provider>
   )

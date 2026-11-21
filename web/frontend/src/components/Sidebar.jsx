@@ -8,10 +8,12 @@ const TYPE_ICONS = {
   video: '🎬',
   note: '📝',
   image: '🖼️',
+  gallery: '🖼️',
 }
 
 export default function Sidebar({
-  current, onSelect, counts, lists, tags, onCreateList, onRefresh, open, onClose, deactivateFilter,
+  current, onSelect, counts, statusCounts, statusCountsType,
+  lists, tags, onCreateList, onRefresh, open, onClose, deactivateFilter,
 }) {
   const [showNewList, setShowNewList] = useState(false)
   const [newListName, setNewListName] = useState('')
@@ -27,6 +29,20 @@ export default function Sidebar({
   const activeType = (t) => deactivateFilter ? false : (current?.kind === 'type' && current.value === t)
   const activeList = (l) => deactivateFilter ? false : (current?.kind === 'list' && current.value === l)
   const activeTag = (t) => deactivateFilter ? false : (current?.kind === 'tag' && current.value === t)
+  const activeStatus = (s) => deactivateFilter ? false :
+    (current?.kind === 'type' && current.status === s)
+
+  // 当前是否在视频/图集模式下：是 → 显示「下载状态」section
+  const inMediaType = !deactivateFilter &&
+    current?.kind === 'type' && (current.value === 'video' || current.value === 'gallery')
+
+  const STATUS_ITEMS = [
+    { key: 'cloud',       label: '已上云',    icon: '☁️', cls: 'status-cloud' },
+    { key: 'local',       label: '已下载',    icon: '📥', cls: 'status-local' },
+    { key: 'downloading', label: '下载中',    icon: '⏳', cls: 'status-downloading' },
+    { key: 'failed',      label: '下载失败',  icon: '✕', cls: 'status-failed' },
+    { key: 'pending',     label: '待下载',    icon: '·',  cls: 'status-pending' },
+  ]
 
   const submit = async () => {
     if (!newListName.trim()) return
@@ -67,6 +83,7 @@ export default function Sidebar({
           {[
             { key: 'link', label: '链接', icon: TYPE_ICONS.link },
             { key: 'video', label: '视频', icon: TYPE_ICONS.video },
+            { key: 'gallery', label: '图集', icon: TYPE_ICONS.gallery },
             { key: 'note', label: '笔记', icon: TYPE_ICONS.note },
             { key: 'image', label: '图片', icon: TYPE_ICONS.image },
           ].map(t => (
@@ -81,6 +98,40 @@ export default function Sidebar({
             </div>
           ))}
         </div>
+
+        {/* 下载状态（仅视频/图集模式下显示） */}
+        {inMediaType && (
+          <div className="section">
+            <div className="section-title">
+              <span>下载状态</span>
+              {current.status && (
+                <button
+                  className="add-btn"
+                  title="清除状态筛选"
+                  onClick={() => onSelect({ kind: 'type', value: current.value })}
+                >×</button>
+              )}
+            </div>
+            {STATUS_ITEMS.map(s => (
+              <div
+                key={s.key}
+                className={'item status-item ' + (activeStatus(s.key) ? 'active' : '')}
+                onClick={() => {
+                  if (activeStatus(s.key)) {
+                    onSelect({ kind: 'type', value: current.value })
+                  } else {
+                    onSelect({ kind: 'type', value: current.value, status: s.key })
+                  }
+                  onClose?.()
+                }}
+              >
+                <span className={'status-badge ' + s.cls} style={{ position: 'static', minWidth: 40, justifyContent: 'center' }}>{s.icon}</span>
+                <span className="label">{s.label}</span>
+                <span className="count">{(statusCounts && statusCountsType === current.value) ? (statusCounts[s.key] || 0) : 0}</span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* 列表 */}
         <div className="section">
