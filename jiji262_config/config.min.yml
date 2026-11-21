@@ -1,0 +1,15 @@
+# jiji262/douyin-downloader 调用配置（最小化）
+#
+# 为什么不用 jiji262 自带的 config.example.yml：
+#   - config.example.yml 是给独立使用者参考的模板，里面有示例用户 URL（link:）
+#   - 我们只通过 -u 命令行传单个 URL 触发下载，如果 link: 有内容 jiji262 会一并处理
+#   - 本文件确保只下载 -u 指定的 URL，不混入配置里的 link
+#
+# path / video_quality / thread 等通过命令行 -p / -t 传，不用在这里写
+# 复制本仓库默认配置到用户本地：cp jiji262_config/config.min.yml ~/.config/douyin-collect/jiji262.yml
+
+# 必填：留空列表，禁止从配置拉 URL
+link: []
+
+# 其余字段全部走 jiji262 内置 DEFAULT_CONFIG（path/video_quality/thread/...）
+# 想要完全控制可在 ~/.config/douyin-collect/jiji262.yml 里覆盖

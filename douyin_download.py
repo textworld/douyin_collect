@@ -15,16 +15,34 @@ Douyin 无水印视频下载器
 
 License: MIT
 """
+
 from __future__ import annotations
 
 import argparse
 import csv
 import json
 import os
+import platform
 import re
+import subprocess
 import sys
+import tempfile
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+
+IS_WINDOWS = platform.system() == "Windows"
+IS_MACOS = platform.system() == "Darwin"
+
+# Windows: 启用 ANSI 转义码（win10+）
+if IS_WINDOWS:
+    try:
+        import colorama  # type: ignore
+
+        colorama.init()
+    except ImportError:
+        # 没有装也能跑，只是没颜色
+        pass
 
 # 移动端 UA — Genius-Society/tiktok_parser 源码里用的同一个
 UA = (
@@ -33,24 +51,23 @@ UA = (
     "Version/17.0 Mobile/15E148 Safari/604.1"
 )
 
-DEFAULT_HISTORY_FILE = (
-    Path.home() / '.local' / 'share' / 'douyin-download' / 'history.csv'
-)
+DEFAULT_HISTORY_FILE = Path.home() / ".local" / "share" / "douyin-download" / "history.csv"
 
 HISTORY_FIELDS = [
-    'aweme_id',
-    'title',
-    'method',            # tiktok_parser / tikhub
-    'source_url',        # 用户输入
-    'parsed_url',        # 解析出的无水印 URL
-    'output_path',       # 最终本地路径
-    'size_bytes',
-    'downloaded_at',     # ISO 8601, e.g. 2026-09-06T19:25:00
-    'tikhub_cost_usd',   # 走 tikhub 时的估算成本
+    "aweme_id",
+    "title",
+    "method",  # tiktok_parser / tikhub
+    "source_url",  # 用户输入
+    "parsed_url",  # 解析出的无水印 URL
+    "output_path",  # 最终本地路径
+    "size_bytes",
+    "downloaded_at",  # ISO 8601, e.g. 2026-09-06T19:25:00
+    "tikhub_cost_usd",  # 走 tikhub 时的估算成本
 ]
 
 
 # ───────────────────────────── 输入解析 ─────────────────────────────
+
 
 def extract_candidate(text: str) -> tuple[str | None, str | None]:
     """从分享文本里提取第一个 URL 或 19 位纯数字 aweme_id。
@@ -60,14 +77,14 @@ def extract_candidate(text: str) -> tuple[str | None, str | None]:
     if not text:
         return None, None
     # URL 优先；中文 unicode 范围用于排除掉中文标点但保留 URL 里的合法字符
-    m = re.search(r'https?://[^\s\u4e00-\u9fff]+', text)
+    m = re.search(r"https?://[^\s\u4e00-\u9fff]+", text)
     if m:
-        url = m.group(0).rstrip('.,)。，;；!！?？')
-        return 'url', url
+        url = m.group(0).rstrip(".,)。，;；!！?？")
+        return "url", url
     # 19 位纯数字（也允许 15-22 位宽松匹配）
-    m = re.search(r'\b(\d{15,22})\b', text)
+    m = re.search(r"\b(\d{15,22})\b", text)
     if m:
-        return 'aweme_id', m.group(1)
+        return "aweme_id", m.group(1)
     return None, None
 
 
@@ -86,7 +103,7 @@ def get_aweme_id_from_url(url: str) -> str:
     import requests
 
     # 0) URL 里直接有 /video/{ID}（长链 www.douyin.com/video/ID 走这里）
-    m = re.search(r'/video/(\d{15,22})', url)
+    m = re.search(r"/video/(\d{15,22})", url)
     if m:
         return m.group(1)
 
@@ -100,12 +117,12 @@ def get_aweme_id_from_url(url: str) -> str:
     r.close()  # 释放连接
 
     if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
-        location = r.headers.get('Location', '')
-        m = re.search(r'/video/(\d{15,22})', location)
+        location = r.headers.get("Location", "")
+        m = re.search(r"/video/(\d{15,22})", location)
         if m:
             return m.group(1)
         # 兜底：从 Location URL 的最后一段拿
-        last = location.split('?')[0].strip('/').split('/')[-1]
+        last = location.split("?")[0].strip("/").split("/")[-1]
         if last.isdigit() and 15 <= len(last) <= 22:
             return last
 
@@ -116,10 +133,10 @@ def get_aweme_id_from_url(url: str) -> str:
         allow_redirects=True,
         timeout=15,
     )
-    m = re.search(r'/video/(\d{15,22})', r2.url)
+    m = re.search(r"/video/(\d{15,22})", r2.url)
     if m:
         return m.group(1)
-    last = r2.url.split('?')[0].strip('/').split('/')[-1]
+    last = r2.url.split("?")[0].strip("/").split("/")[-1]
     if last.isdigit() and 15 <= len(last) <= 22:
         return last
     m = re.search(r'aweme_id["\s:=]+(\d{15,22})', r2.text)
@@ -130,6 +147,7 @@ def get_aweme_id_from_url(url: str) -> str:
 
 
 # ───────────────────────────── 方法 A：tiktok_parser ─────────────────────────────
+
 
 def parse_via_tiktok_parser(share_text: str) -> tuple[str, str, str]:
     """复刻 Genius-Society/tiktok_parser 的核心算法。
@@ -146,7 +164,7 @@ def parse_via_tiktok_parser(share_text: str) -> tuple[str, str, str]:
     if not kind:
         raise ValueError("输入里没找到 URL 或数字 ID")
 
-    if kind == 'url':
+    if kind == "url":
         aweme_id = get_aweme_id_from_url(val)
     else:
         aweme_id = val
@@ -158,10 +176,7 @@ def parse_via_tiktok_parser(share_text: str) -> tuple[str, str, str]:
     pattern = re.compile(r"window\._ROUTER_DATA\s*=\s*(.*?)</script>", re.DOTALL)
     m = pattern.search(r.text)
     if not m or not m.group(1):
-        raise ValueError(
-            "iesdouyin 页面里找不到 _ROUTER_DATA（可能触发反爬，"
-            "或抖音已改版前端结构）"
-        )
+        raise ValueError("iesdouyin 页面里找不到 _ROUTER_DATA（可能触发反爬，或抖音已改版前端结构）")
 
     jd = json.loads(m.group(1).strip())
     try:
@@ -178,7 +193,7 @@ def parse_via_tiktok_parser(share_text: str) -> tuple[str, str, str]:
 
 # ───────────────────────────── 方法 B：TikHub SDK ─────────────────────────────
 
-DEFAULT_KEY_FILE = Path.home() / '.config' / 'tikhub' / 'key'
+DEFAULT_KEY_FILE = Path.home() / ".config" / "tikhub" / "key"
 
 
 def _resolve_tikhub_api_key(
@@ -203,7 +218,7 @@ def _resolve_tikhub_api_key(
         try:
             v = key_file.read_text().strip()
         except OSError as e:
-            raise EnvironmentError(f"读取 key 文件失败: {key_file}: {e}") from e
+            raise OSError(f"读取 key 文件失败: {key_file}: {e}") from e
         if v:
             # 权限提醒（不阻塞）
             mode = key_file.stat().st_mode & 0o777
@@ -214,20 +229,34 @@ def _resolve_tikhub_api_key(
                 )
             return v
 
-    env_val = os.environ.get('TIKHUB_API_KEY', '').strip()
+    env_val = os.environ.get("TIKHUB_API_KEY", "").strip()
     if env_val:
         return env_val
 
-    raise EnvironmentError(
+    raise OSError(
         "找不到 TikHub API key。按优先级检查：\n"
         "  1. --api-key 参数（程序调用时传入）\n"
         f"  2. 文件 {key_file}\n"
         "  3. 环境变量 TIKHUB_API_KEY\n"
         "\n推荐用文件方式（权限可控、不进 shell history）：\n"
-        f"  mkdir -p {key_file.parent} && chmod 700 {key_file.parent}\n"
-        f"  umask 077 && printf '%s' 'tk-xxxxx' > {key_file} && chmod 600 {key_file}\n"
+        f"  {_key_setup_hint_unix(key_file) if not IS_WINDOWS else _key_setup_hint_windows(key_file)}\n"
         "\n或临时环境变量（会留在 shell history，谨慎）：\n"
-        "  export TIKHUB_API_KEY='tk-xxxxx'"
+        + ("  export TIKHUB_API_KEY='tk-xxxxx'" if not IS_WINDOWS else "  $env:TIKHUB_API_KEY = 'tk-xxxxx'")
+    )
+
+
+def _key_setup_hint_unix(key_file: Path) -> str:
+    return (
+        f"  mkdir -p {key_file.parent} && chmod 700 {key_file.parent}\n"
+        f"  umask 077 && printf '%s' 'tk-xxxxx' > {key_file} && chmod 600 {key_file}"
+    )
+
+
+def _key_setup_hint_windows(key_file: Path) -> str:
+    return (
+        f"  New-Item -ItemType Directory -Force -Path '{key_file.parent}'\n"
+        f"  Set-Content -Path '{key_file}' -Value 'tk-xxxxx'\n"
+        "  icacls.exe '$file' /inheritance:r /grant:r $env:USERNAME:R"
     )
 
 
@@ -239,13 +268,13 @@ def _find_play_url(obj, depth: int = 0):
     if depth > 10:
         return None
     if isinstance(obj, dict):
-        if 'play_addr' in obj:
-            play = obj['play_addr']
+        if "play_addr" in obj:
+            play = obj["play_addr"]
             urls = None
             if isinstance(play, dict):
-                urls = play.get('url_list')
+                urls = play.get("url_list")
             else:
-                urls = getattr(play, 'url_list', None)
+                urls = getattr(play, "url_list", None)
             if isinstance(urls, list) and urls:
                 return urls[0]
         for v in obj.values():
@@ -257,7 +286,7 @@ def _find_play_url(obj, depth: int = 0):
             r = _find_play_url(v, depth + 1)
             if r:
                 return r
-    elif hasattr(obj, '__dict__'):  # pydantic / dataclass
+    elif hasattr(obj, "__dict__"):  # pydantic / dataclass
         for v in vars(obj).values():
             r = _find_play_url(v, depth + 1)
             if r:
@@ -275,7 +304,7 @@ def parse_via_tikhub(share_text: str, api_key: str | None = None) -> tuple[str, 
     kind, val = extract_candidate(share_text)
     if not kind:
         raise ValueError("输入里没找到 URL 或数字 ID")
-    if kind == 'aweme_id':
+    if kind == "aweme_id":
         aweme_id = val
     else:
         aweme_id = get_aweme_id_from_url(val)
@@ -290,10 +319,10 @@ def parse_via_tikhub(share_text: str, api_key: str | None = None) -> tuple[str, 
         raise ValueError("TikHub 返回结构里找不到 play_addr.url_list")
 
     # 同样的 playwm → play trick 兜底
-    video_url = video_url.replace('playwm', 'play')
+    video_url = video_url.replace("playwm", "play")
 
     # 标题 — 递归找 desc 字段
-    title = _find_field(result, 'desc') or ''
+    title = _find_field(result, "desc") or ""
     return video_url, aweme_id, title
 
 
@@ -312,7 +341,7 @@ def _find_field(obj, field: str, depth: int = 0):
             r = _find_field(v, field, depth + 1)
             if r:
                 return r
-    elif hasattr(obj, '__dict__'):
+    elif hasattr(obj, "__dict__"):
         v = getattr(obj, field, None)
         if isinstance(v, str):
             return v
@@ -323,7 +352,420 @@ def _find_field(obj, field: str, depth: int = 0):
     return None
 
 
+# ───────────────────────────── 方法 C：jiji262/douyin-downloader CLI ─────────────────────────────
+# 作为 TikHub 限流后的备选。
+# 实现思路：subprocess 调 `python run.py -u URL -p out_dir`。
+# 不嵌代码到本项目；首次调用时自动 git clone 到 ~/.local/share/douyin_collect/jiji262-douyin-downloader/。
+
+DEFAULT_JIJI262_CACHE_DIR = Path.home() / ".local" / "share" / "douyin_collect" / "jiji262-douyin-downloader"
+JIJI262_REPO_URL = "https://github.com/jiji262/douyin-downloader.git"
+
+# 仓库自带的最小 config，驱动 parse_via_jiji262 调用。
+# - 为什么不用 jiji262 自带的 config.example.yml：里面有一个示例用户 URL (link:)，会
+#   被 jiji262 一并处理，导致我们只传 -u 的时候输出目录里什么都没有。
+# - 优先级：用户 --config > ~/.config/douyin-collect/jiji262.yml > 本仓库默认
+_PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_JIJI262_CONFIG = _PROJECT_ROOT / "jiji262_config" / "config.min.yml"
+USER_JIJI262_CONFIG = Path.home() / ".config" / "douyin-collect" / "jiji262.yml"
+
+# 匹配 jiji262 config.yml 顶层 link: 块的正则
+# 例：
+#   link:
+#   - https://www.douyin.com/user/xxx
+#   - https://www.douyin.com/user/yyy
+# 改成 link: []。^link:$ 必须在行首；后续 ^- （可能带前导空格）都算列表项。
+_JIJI262_LINK_BLOCK_RE = re.compile(
+    r"(?m)^link:\s*\n(?:[ \t]*-[ \t]*.*\n?)*"
+)
+
+
+def _strip_jiji262_link_block(cfg_path: Path) -> bool:
+    """把 jiji262 配置里的顶层 link: 列表清空，避免和 -u 传入的 URL 混在一起下载。
+
+    Returns
+    -------
+    bool
+        True 表示文件被修改；False 表示原本就 link: [] 或文件不存在 / 读不到。
+
+    Notes
+    -----
+    - 用纯文本替换而不是 yaml.safe_load，避免引入 PyYAML 依赖。
+    - 写回用临时文件 + os.replace 原子替换，防止半截文件被 jiji262 读到。
+    - 如果 jiji262 把 link: 写成 ``link: []``（已经在空列表），正则不会匹配，返回 False。
+    """
+    if not cfg_path.is_file():
+        return False
+    try:
+        text = cfg_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    new_text, n_repl = _JIJI262_LINK_BLOCK_RE.subn("link: []\n", text)
+    if n_repl == 0:
+        return False
+    if new_text == text:
+        return False
+    tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
+    tmp.write_text(new_text, encoding="utf-8")
+    os.replace(tmp, cfg_path)
+    return True
+
+
+def _ensure_jiji262_installed(cache_dir: Path | None = None) -> Path:
+    """检查/克隆 jiji262/douyin-downloader 到 cache_dir。
+
+    返回本地 repo 路径。
+    """
+    target = cache_dir or DEFAULT_JIJI262_CACHE_DIR
+    run_py = target / "run.py"
+    if not run_py.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # 优先浅克隆（历史太深不必要）
+        proc = subprocess.run(
+            ["git", "clone", "--depth", "1", JIJI262_REPO_URL, str(target)],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode != 0 or not run_py.is_file():
+            raise RuntimeError(
+                f"jiji262 clone 失败: {proc.stderr.strip()[-500:] or proc.stdout.strip()[-500:]}\n"
+                f"请手动 git clone {JIJI262_REPO_URL} {target}"
+            )
+    return target
+
+
+def parse_via_jiji262(
+    share_text: str,
+    output_dir: str | Path | None = None,
+    *,
+    timeout: int = 600,
+    cookies_json: str | Path | None = None,
+    config_yaml: str | Path | None = None,
+    on_log: Callable[[str, str], None] | None = None,
+) -> tuple[list[str], str, str, str]:
+    """用 jiji262/douyin-downloader 走 Playwright/TikHub 补充路径下载。
+
+    与 parse_via_tikhub 不同：本函数返回的不是 URL，而是**已下载的本地 .mp4 路径**。
+    调用方（web/backend/jobs.py）需要负责 cp/mv 到最终位置。
+
+    Parameters
+    ----------
+    share_text : str
+        抖音分享文本（含链接或 aweme_id）。
+    output_dir : str | Path | None
+        jiji262 下载产物的临时目录。None = 用系统 tempdir 创建。
+    timeout : int
+        subprocess 超时（秒）。jiji262 可能会引 Playwright 慢一点。
+    cookies_json : str | Path | None
+        显式指定 cookies 文件。None = 用 jiji262 默认 config/cookies.json。
+        若 jiji262 config 里启用了 browser_fallback，还需要 cookie。
+    config_yaml : str | Path | None
+        指定 jiji262 配置文件。优先级：None > ~/.config/douyin-collect/jiji262.yml > 本仓库默认
+        （jiji262_config/config.min.yml）。不要传 jiji262 自带的 config.example.yml，里面
+        有示例 link: 会混在一起下载，导致输出目录里找不到 -u 指定的视频。
+
+        **每次调用都会把所用配置里的顶层 ``link:`` 列表清空**，避免里面存的收藏 URL
+        跟 -u 一并被 jiji262 下载。本仓库默认配置 ``link: []``，不受影响。
+    on_log : Callable[[level, message], None] | None
+        可选的日志回调。每收到一行 jiji262 输出就会调一次（level ∈ "info" / "warn" / "error"）。
+        调用方可以把这个接上 job_logs 表 / 远程上报 / 本地文件。
+
+    Returns
+    -------
+    (paths, aweme_id, title, kind)
+        paths: list[str]
+            - kind="video"   → 1 个路径（mp4）
+            - kind="gallery" → N 个路径（jpg/jpeg/png/webp）
+        aweme_id: 从文件名解析的 aweme_id。
+        title: 从文件名解析的标题（可能为空）。
+        kind: "video" | "gallery"
+
+    Raises
+    ------
+    RuntimeError: jiji262 clone 失败、下载超时、退出码非 0、产出文件为空。
+    ValueError: share_text 里没找到 URL 或 19 位 ID。
+    """
+    kind, val = extract_candidate(share_text)
+    if not kind:
+        raise ValueError(f"输入里没找到 URL 或 19 位数字 ID: {share_text[:80]!r}")
+
+    if kind == "aweme_id":
+        # jiji262 支持纯 ID：https://www.douyin.com/video/{id}
+        url = f"https://www.douyin.com/video/{val}"
+    else:
+        url = val
+
+    repo = _ensure_jiji262_installed()
+
+    # 准备临时输出目录
+    if output_dir is None:
+        tmp = Path(tempfile.mkdtemp(prefix="jiji262_dl_"))
+    else:
+        tmp = Path(output_dir)
+        tmp.mkdir(parents=True, exist_ok=True)
+
+    # 调 subprocess - 使用与用户成功相同的方式
+    # 在 jiji262 目录下执行: python run.py -c config.yml -u <url> -p <tmp> -t 1 -v
+    config_path = Path(cookies_json) if cookies_json else (repo / "config" / "cookies.json")
+    # 选配置文件：显式传入 > 用户 ~/.config/douyin-collect/jiji262.yml > jiji262 config.yml > 本仓库默认
+    if config_yaml:
+        cfg_path = Path(config_yaml)
+    elif USER_JIJI262_CONFIG.is_file():
+        cfg_path = USER_JIJI262_CONFIG
+    else:
+        # 检查 jiji262 的 config.yml 是否存在（用户成功使用的）
+        jiji_config_yml = repo / "config.yml"
+        if jiji_config_yml.is_file():
+            cfg_path = jiji_config_yml
+        else:
+            cfg_path = DEFAULT_JIJI262_CONFIG
+
+    # 根据 cfg_path 决定如何在命令中使用 -c
+    # 如果 cfg_path 是绝对路径，或者不是 repo 目录的子路径，就用绝对路径
+    # 否则使用相对路径 config.yml
+    if cfg_path.is_absolute() or not str(cfg_path).startswith(str(repo)):
+        cfg_arg = str(cfg_path)
+    else:
+        cfg_arg = "config.yml"
+
+    # 清空配置里的 link: 列表，避免和 -u 传入的 URL 混在一起被 jiji262 一并处理。
+    # 我们的本仓库默认 config.min.yml 本身就是 link: []，不用动；这里只动用户配置
+    # （包括 ~/.config/douyin-collect/jiji262.yml 和 ~/.local/share/.../config.yml）。
+    if cfg_path.resolve() != DEFAULT_JIJI262_CONFIG.resolve():
+        try:
+            _strip_jiji262_link_block(cfg_path)
+        except Exception as _e:  # noqa: BLE001 - 不能让清理失败导致下载崩
+            sys.stderr.write(
+                f"[warn] 清空 {cfg_path} 的 link: 失败：{_e}\n"
+            )
+
+    cmd = [
+        sys.executable,
+        str(repo / "run.py"),
+        "-u",
+        url,
+        "-p",
+        str(tmp),
+        "-t",
+        "1",  # 单线程（不与我们的并发控制叠加）
+        "-c",
+        cfg_arg,
+        "-v",  # 启用详细日志
+    ]
+    if cookies_json:
+        env = os.environ.copy()
+        env["DOUYIN_COOKIES_PATH"] = str(config_path)
+    else:
+        env = None
+
+    proc = _run_jiji262_subprocess(
+        cmd, repo=repo, env=env, timeout=timeout, on_log=on_log,
+    )
+
+    if proc.returncode != 0:
+        err = proc.stderr.strip()[-600:] or proc.stdout.strip()[-600:]
+        raise RuntimeError(f"jiji262 CLI 退出码 {proc.returncode}\n{err}")
+
+    # 产出扫描：可能是视频（*.mp4） 也可能是图集（*.jpg/*.jpeg/*.png/*.webp）
+    # jiji262 会按 filename_template 套一层 author_dir / date_dir，要 rglob
+    media_kind, media_files = _classify_jiji262_output(tmp)
+    if not media_files:
+        stdout = proc.stdout
+        tail = stdout[-1500:] if len(stdout) > 1500 else stdout
+        raise RuntimeError(
+            f"jiji262 没产出可用文件（没 mp4 / 没 *.jpg/*.png/*.webp），输出目录: {tmp}\n"
+            f"--- jiji262 输出末尾 ---\n{tail}"
+        )
+
+    # 以第一个文件解析 aweme_id / title（jiji262 命名一致）
+    first = media_files[0]
+    aweme_id, title = _extract_aweme_id_and_title(first)
+
+    # 统一返回 4 元组：(paths, aweme_id, title, kind)
+    # - kind="video"   → paths 是 1 个 str（mp4 路径）
+    # - kind="gallery" → paths 是 N 个 str（图片路径列表）
+    # 列表是 list[str] / str 的互变后，原型仅 jobs.py 调用，容易统一调用点
+    if media_kind == "video":
+        return [str(first)], aweme_id, title, "video"
+    return [str(p) for p in media_files], aweme_id, title, "gallery"
+
+
+# 允许的图片后缀（按出现顺序排序：jpeg 优于 jpg）
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def _classify_jiji262_output(out_dir: Path) -> tuple[str, list[Path]]:
+    """扫描 jiji262 产出目录，返回 (kind, sorted_paths)。
+
+    - 找到 .mp4 → ("video", [mp4_path])
+    - 找到 ≥1 张图片 → ("gallery", [img1, img2, ...] 按文件名排序）
+    - 都没有 → ("video", [])
+    """
+    out_dir = Path(out_dir)
+    mp4_files = sorted(out_dir.rglob("*.mp4"))
+    if mp4_files:
+        return "video", mp4_files
+
+    images: list[Path] = []
+    for ext in _IMAGE_EXTS:
+        images.extend(sorted(out_dir.rglob(f"*{ext}")))
+    if images:
+        # 去重（同一个文件被多个后缀规则匹配会重复，比如 .jpeg + .jpg）
+        seen: set[Path] = set()
+        unique: list[Path] = []
+        for p in images:
+            if p not in seen:
+                seen.add(p)
+                unique.append(p)
+        return "gallery", unique
+    return "video", []
+
+
+def _guess_mime(p: Path) -> str:
+    ext = p.suffix.lower()
+    return {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+    }.get(ext, "application/octet-stream")
+
+
+# jiji262 的 aweme_id 是 19 位数字（官方定义），但偶尔也出现 15–20 位的变种。
+# 与 jiji262 utils/patterns.py 中的 aweme_id_pattern 保持一致。
+_AWEME_ID_RE = re.compile(r"(?<!\d)(\d{15,20})(?!\d)")
+
+
+def _extract_aweme_id_and_title(file_path: Path) -> tuple[str, str]:
+    """从 jiji262 产出文件名里抽 (aweme_id, title)。
+
+    为什么不用 ``file_stem.split("_")[-1]``：
+        video 文件名是 ``<date>_<title>_<aweme_id>`` —— 最后一段是 id。OK。
+        gallery 文件名是 ``<date>_<title>_<aweme_id>_<index>`` —— 最后一段是 index，不是 id。
+        title 里也可能含下划线，于是 split-by-_ 不可靠。
+    应对：
+        扫文件名里的连续 15–20 位数字，取最后一个当作 aweme_id（jiji262 默认模板里只有 id 是这么长的纯数字）。
+        title 则是把该 id 之前、首个下划线分隔块之后的剩余内容拼回去。
+    """
+    stem = file_path.stem
+    # 找最后一个匹配的 15-20 位数字
+    matches = list(_AWEME_ID_RE.finditer(stem))
+    if not matches:
+        return "", ""
+    # 取最后一个作为 aweme_id
+    last = matches[-1]
+    aweme_id = last.group(1)
+
+    # title：取第一个 _ 之后、aweme_id 之前的部分（适配 ``<date>_<title>_<id>``）
+    # jiji262 默认模板结构是固定的：{date}_{title}_{id}
+    before_id = stem[: last.start()].rstrip("_")
+    # date 部分是 ``YYYY-MM-DD`` ，第一个 _ 就是分隔 date 与 title
+    first_un = before_id.find("_")
+    title = before_id[first_un + 1 :] if first_un >= 0 else ""
+    return aweme_id, title
+
+
+# ───────────────────────────── jiji262 子进程调用 ─────────────────────────────
+
+_ANSI_ESC = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")  # 去 ANSI 颜色码
+
+
+def _strip_ansi(s: str) -> str:
+    """去 jiji262 输出里的 ANSI 转义（颜色 / 框线 ANSI 表）。"""
+    return _ANSI_ESC.sub("", s)
+
+
+def _classify_level(line: str) -> str:
+    """根据一行输出推断 log 级别。jiji262 使用 ⚠/✗/✘ 当 warn/error。"""
+    if any(sym in line for sym in ("✗", "✘", "Traceback")):
+        return "error"
+    # ERROR / Error / warn / Warning / ⚠ （大小写不敏感）
+    lower = line.lower()
+    if "error" in lower or "warn" in lower or "⚠" in line:
+        # error 优先于 warn（“WARN” 不会在 “ERROR” 里出现，但防隐含）
+        if "error" in lower and "warn" not in lower:
+            return "error"
+        if "warn" in lower or "⚠" in line:
+            return "warn"
+    return "info"
+
+
+def _run_jiji262_subprocess(
+    cmd: list[str],
+    *,
+    repo: Path,
+    env: dict | None,
+    timeout: int,
+    on_log: Callable[[str, str], None] | None,
+) -> subprocess.CompletedProcess[str]:
+    """跑 jiji262 子进程。
+
+    - 传了 on_log：Popen + 读线程，逐行调 on_log(level, line) 且存到 collected。
+    - 未传 on_log：subprocess.run 一次性收，行为与原代码一致。
+
+    返回值：subprocess.CompletedProcess[returncode, stdout, stderr]，调用方可统一用
+    proc.returncode / proc.stdout / proc.stderr。
+    """
+    if on_log is None:
+        # 原行为：一次性收
+        return subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=timeout, cwd=str(repo), env=env,
+        )
+
+    # 需要逐行：Popen + 读线程。stdout + stderr 合并到一起以免顺序混乱。
+    import threading
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,  # merge
+        text=True,
+        cwd=str(repo),
+        env=env,
+        bufsize=1,  # line-buffered
+    )
+    collected: list[str] = []
+    died = threading.Event()
+
+    def _reader():
+        try:
+            for raw in proc.stdout:
+                line = _strip_ansi(raw.rstrip("\n"))
+                if not line:
+                    continue
+                collected.append(line)
+                try:
+                    on_log(_classify_level(line), line)
+                except Exception:
+                    pass  # 回调报错不应中断子进程读取
+        except Exception:
+            pass
+        finally:
+            died.set()
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        t.join(timeout=2)
+        raise subprocess.TimeoutExpired(cmd, timeout) from None
+    t.join(timeout=2)
+
+    class _CP:
+        pass
+    cp = _CP()
+    cp.returncode = proc.returncode
+    cp.stdout = "\n".join(collected)
+    cp.stderr = ""
+    return cp
+
+
 # ───────────────────────────── 下载 ─────────────────────────────
+
 
 def download(url: str, save_path: Path, progress: bool = True) -> tuple[int, int]:
     """Chrome 式下载：先存为 <save_path>.crdownload，下载完再原子 rename。
@@ -332,11 +774,12 @@ def download(url: str, save_path: Path, progress: bool = True) -> tuple[int, int
     Returns (content_length, written_bytes).
     """
     import requests
+
     save_path = Path(save_path)
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
     # temp = final + '.crdownload'，如 video.mp4 -> video.mp4.crdownload
-    temp_path = save_path.with_name(save_path.name + '.crdownload')
+    temp_path = save_path.with_name(save_path.name + ".crdownload")
 
     # 如果上次的 .crdownload 还在（中断了），删除重下（Chrome 也会这么处理）
     if temp_path.exists():
@@ -351,10 +794,10 @@ def download(url: str, save_path: Path, progress: bool = True) -> tuple[int, int
 
     with requests.get(url, headers={"User-Agent": UA}, stream=True, timeout=60) as r:
         r.raise_for_status()
-        total = int(r.headers.get('content-length', 0))
+        total = int(r.headers.get("content-length", 0))
         written = 0
         chunk_size = 64 * 1024
-        with open(temp_path, 'wb') as f:
+        with open(temp_path, "wb") as f:
             for chunk in r.iter_content(chunk_size=chunk_size):
                 if chunk:
                     f.write(chunk)
@@ -373,12 +816,13 @@ def download(url: str, save_path: Path, progress: bool = True) -> tuple[int, int
 
 # ───────────────────────────── CSV 历史记录 ─────────────────────────────
 
+
 def _load_history(path: Path) -> list[dict]:
     """读取历史 CSV。文件不存在返回 []，读失败也返回 [] 并警告。"""
     if not path.is_file():
         return []
     try:
-        with open(path, 'r', encoding='utf-8', newline='') as f:
+        with open(path, encoding="utf-8", newline="") as f:
             return list(csv.DictReader(f))
     except (OSError, csv.Error) as e:
         print(f"[!] 读取 history 失败 {path}: {e}", file=sys.stderr)
@@ -388,13 +832,13 @@ def _load_history(path: Path) -> list[dict]:
 def _save_history(path: Path, records: list[dict]) -> None:
     """原子写入历史 CSV（写到 .tmp 后 rename）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp = path.with_suffix(path.suffix + ".tmp")
     try:
-        with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
             w.writeheader()
             for r in records:
-                row = {k: r.get(k, '') for k in HISTORY_FIELDS}
+                row = {k: r.get(k, "") for k in HISTORY_FIELDS}
                 w.writerow(row)
         os.replace(tmp, path)
     except OSError:
@@ -405,7 +849,7 @@ def _save_history(path: Path, records: list[dict]) -> None:
 
 def _find_in_history(aweme_id: str, history: list[dict]) -> dict | None:
     for r in history:
-        if r.get('aweme_id') == aweme_id:
+        if r.get("aweme_id") == aweme_id:
             return r
     return None
 
@@ -419,13 +863,60 @@ def _append_history(path: Path, record: dict) -> None:
 
 def _print_history_record(rec: dict) -> None:
     """打印一条历史记录（人类可读）。"""
-    title = (rec.get('title') or '(无标题)')[:60]
+    title = (rec.get("title") or "(无标题)")[:60]
     print(f"    title    : {title}")
     print(f"    路径     : {rec.get('output_path', '?')}")
     print(f"    大小     : {rec.get('size_bytes', '?')} bytes")
     print(f"    时间     : {rec.get('downloaded_at', '?')}")
     print(f"    方法     : {rec.get('method', '?')}")
-    print(f"    强制重下 : 加 --force")
+    print("    强制重下 : 加 --force")
+
+
+def _default_download_dir() -> Path:
+    """跨平台默认下载目录。
+
+    优先级：
+    1. 环境变量 DOUYIN_DOWNLOAD_DIR
+    2. 系统标准目录：
+       - Windows:  %USERPROFILE%/Downloads
+       - macOS:    ~/Downloads
+       - Linux:    $XDG_DOWNLOAD_DIR 或 ~/Downloads
+    """
+    env = os.environ.get("DOUYIN_DOWNLOAD_DIR")
+    if env:
+        return Path(env).expanduser()
+
+    home = Path.home()
+
+    if IS_WINDOWS:
+        # Windows 上 USERPROFILE 几乎一定是真实家目录
+        return home / "Downloads"
+
+    if IS_MACOS:
+        return home / "Downloads"
+
+    # Linux / *BSD: 遵循 XDG Base Directory
+    xdg = os.environ.get("XDG_DOWNLOAD_DIR")
+    if xdg:
+        return Path(xdg)
+
+    # 尝试 xdg-user-dir（如果装了）
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            ["xdg-user-dir", "DOWNLOAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return Path(out.stdout.strip())
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+
+    return home / "Downloads"
 
 
 def _resolve_output_path(
@@ -436,21 +927,23 @@ def _resolve_output_path(
     """计算最终输出路径。优先级：
 
     1. --output（完整路径）。如果以 '/' 结尾则视为目录，加默认文件名
+       - Windows 上可以用 '\\' 结尾或直接传存在的目录
     2. --output-dir（目录 + 默认文件名）
-    3. ~/Downloads/<aweme_id>.mp4
+    3. _default_download_dir() / <aweme_id>.mp4
     """
-    default_name = f'{aweme_id}.mp4'
+    default_name = f"{aweme_id}.mp4"
 
     if output:
         p = Path(output).expanduser()
-        if str(output).endswith('/') or p.is_dir():
+        # 跨平台判定“路径结尾是否为分隔符”
+        if output.endswith(("/", "\\")) or (not p.suffix and p.exists() and p.is_dir()):
             return p / default_name
         return p
 
     if output_dir:
         return Path(output_dir).expanduser() / default_name
 
-    return Path.home() / 'Downloads' / default_name
+    return _default_download_dir() / default_name
 
 
 def _extract_aweme_id_eagerly(share_text: str) -> str | None:
@@ -466,7 +959,7 @@ def _extract_aweme_id_eagerly(share_text: str) -> str | None:
     kind, val = extract_candidate(share_text)
     if not kind:
         return None
-    if kind == 'aweme_id':
+    if kind == "aweme_id":
         return val
     try:
         return get_aweme_id_from_url(val)
@@ -475,6 +968,7 @@ def _extract_aweme_id_eagerly(share_text: str) -> str | None:
 
 
 # ───────────────────────────── CLI ─────────────────────────────
+
 
 def main() -> int:
     global DEFAULT_KEY_FILE
@@ -497,54 +991,54 @@ examples:
   %(prog)s --purge-history                                     # 清空 history（不删文件）
         """,
     )
-    p.add_argument('share', nargs='?', help='抖音分享文本 / URL / 数字 aweme_id')
-    p.add_argument('--output', '-o', help='输出文件完整路径。默认 ~/Downloads/<aweme_id>.mp4')
+    p.add_argument("share", nargs="?", help="抖音分享文本 / URL / 数字 aweme_id")
+    p.add_argument("--output", "-o", help="输出文件完整路径。默认 ~/Downloads/<aweme_id>.mp4")
     p.add_argument(
-        '--output-dir',
+        "--output-dir",
         type=Path,
-        help='输出目录（目录中的默认文件名是 <aweme_id>.mp4）。优先级低于 --output',
+        help="输出目录（目录中的默认文件名是 <aweme_id>.mp4）。优先级低于 --output",
     )
     p.add_argument(
-        '--method',
-        choices=['tikhub', 'tiktok_parser'],
-        default='tikhub',
-        help='解析策略：默认 tikhub（可靠但 0.001 USD/次），可选 tiktok_parser（本地免费但抖音改版后经常失效）',
+        "--method",
+        choices=["jiji262", "tikhub", "tiktok_parser"],
+        default="jiji262",
+        help="解析策略：默认 jiji262（jiji262/douyin-downloader；带 Playwright 后备），可选 tikhub（可靠但 0.001 USD/次）、tiktok_parser（本地免费但抖音改版后经常失效）",
     )
-    p.add_argument('--quiet', '-q', action='store_true', help='静默模式（不打印进度条）')
+    p.add_argument("--quiet", "-q", action="store_true", help="静默模式（不打印进度条）")
     p.add_argument(
-        '--api-key',
-        help='显式传 TikHub API key（最高优先级，不会读文件或 env）',
+        "--api-key",
+        help="显式传 TikHub API key（最高优先级，不会读文件或 env）",
     )
     p.add_argument(
-        '--key-file',
+        "--key-file",
         type=Path,
-        help=f'TikHub API key 文件路径（默认 {DEFAULT_KEY_FILE}）',
+        help=f"TikHub API key 文件路径（默认 {DEFAULT_KEY_FILE}）",
     )
     p.add_argument(
-        '--history-file',
+        "--history-file",
         type=Path,
         default=DEFAULT_HISTORY_FILE,
-        help=f'下载历史 CSV 文件（默认 {DEFAULT_HISTORY_FILE}）',
+        help=f"下载历史 CSV 文件（默认 {DEFAULT_HISTORY_FILE}）",
     )
     p.add_argument(
-        '--force',
-        action='store_true',
-        help='忽略 history，强制重新下载',
+        "--force",
+        action="store_true",
+        help="忽略 history，强制重新下载",
     )
     p.add_argument(
-        '--no-history',
-        action='store_true',
-        help='不读写 history（一次性下载，不记录）',
+        "--no-history",
+        action="store_true",
+        help="不读写 history（一次性下载，不记录）",
     )
     p.add_argument(
-        '--list-history',
-        action='store_true',
-        help='列出历史中所有已下载的 aweme_id，然后退出',
+        "--list-history",
+        action="store_true",
+        help="列出历史中所有已下载的 aweme_id，然后退出",
     )
     p.add_argument(
-        '--purge-history',
-        action='store_true',
-        help='清空 history CSV（不会删除已下载的文件）',
+        "--purge-history",
+        action="store_true",
+        help="清空 history CSV（不会删除已下载的文件）",
     )
     args = p.parse_args()
 
@@ -568,7 +1062,7 @@ examples:
             print(f"[=] 历史不存在: {args.history_file}")
             return 0
         confirm = input(f"清空 {n} 条历史？(y/N) ").strip().lower()
-        if confirm != 'y':
+        if confirm != "y":
             print("已取消")
             return 0
         args.history_file.unlink()
@@ -588,16 +1082,21 @@ examples:
     eager_aweme_id = _extract_aweme_id_eagerly(args.share)
     if eager_aweme_id and not args.no_history and not args.force:
         existing = _find_in_history(eager_aweme_id, _load_history(args.history_file))
-        if existing and Path(existing.get('output_path', '')).is_file():
+        if existing and Path(existing.get("output_path", "")).is_file():
             print(f"[=] {eager_aweme_id} 已在 history 中，跳过下载")
             _print_history_record(existing)
             return 0
 
     # 选解析方法
-    if args.method == 'tiktok_parser':
-        methods = [('tiktok_parser', parse_via_tiktok_parser)]
-    else:  # tikhub
-        methods = [('tikhub', lambda s: parse_via_tikhub(s, api_key=args.api_key))]
+    if args.method == "tiktok_parser":
+        methods = [("tiktok_parser", parse_via_tiktok_parser)]
+    elif args.method == "tikhub":
+        methods = [("tikhub", lambda s: parse_via_tikhub(s, api_key=args.api_key))]
+    elif args.method == "jiji262":
+        # jiji262 返回本地文件路径（不走 URL 下载），下面特殊处理
+        methods = [("jiji262", parse_via_jiji262)]
+    else:
+        p.error(f"未知 method: {args.method}")
 
     # ─── 解析（可能调用 API，需要拿 aweme_id 才能查 history）────
     video_url = aweme_id = title = None
@@ -615,7 +1114,7 @@ examples:
             last_err = e
     else:
         print(f"\n[x] 解析失败。最后错误: {last_err}", file=sys.stderr)
-        if args.method == 'tikhub':
+        if args.method == "tikhub":
             print("\n排查建议：")
             print("  1. 检查 ~/.config/tikhub/key 是否存在且 chmod 600")
             print("  2. 去 https://user.tikhub.io 看余额 / 重新生成 key")
@@ -636,12 +1135,12 @@ examples:
         if existing:
             print(f"\n[=] {aweme_id} 已在 history 中，跳过下载")
             _print_history_record(existing)
-            existing_path = Path(existing.get('output_path', ''))
+            existing_path = Path(existing.get("output_path", ""))
             if existing_path.is_file():
                 print(f"    ✓ 文件存在: {existing_path}")
                 return 0
             else:
-                print(f"    [!] 记录中的文件不存在，将重新下载")
+                print("    [!] 记录中的文件不存在，将重新下载")
                 # 不 return，继续往下走
 
     # ─── 输出路径 ──────────────────────────────
@@ -653,32 +1152,49 @@ examples:
     )
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    # ─── Chrome 式下载：先存 .crdownload，原子 rename ──────────
-    print(f"\n[*] 下载到 {out}")
-    try:
-        total, written = download(video_url, out, progress=not args.quiet)
-    except Exception as e:
-        print(f"\n[x] 下载失败: {e}", file=sys.stderr)
-        leftover = out.with_name(out.name + '.crdownload')
-        if leftover.exists():
-            print(f"    临时文件保留供检查: {leftover}", file=sys.stderr)
-        return 2
-    size_mb = written / 1024 / 1024
-    print(f"[+] 完成: {out}")
-    print(f"    大小: {size_mb:.2f} MB ({written:,} bytes)")
+    # ─── jiji262 返回的是本地文件路径，不是 URL ──────────
+    if succeeded_method == "jiji262":
+        import shutil
+
+        src = Path(video_url)
+        if not src.is_file():
+            print(f"\n[x] jiji262 产出文件不存在: {src}", file=sys.stderr)
+            return 2
+        if out.exists():
+            out.unlink()
+        shutil.move(str(src), str(out))
+        total = out.stat().st_size
+        written = total
+        print(f"\n[*] jiji262 产物移到 {out}")
+        print(f"[+] 完成: {out}")
+        print(f"    大小: {written / 1024 / 1024:.2f} MB ({written:,} bytes)")
+    else:
+        # ─── Chrome 式下载：先存 .crdownload，原子 rename ──────────
+        print(f"\n[*] 下载到 {out}")
+        try:
+            total, written = download(video_url, out, progress=not args.quiet)
+        except Exception as e:
+            print(f"\n[x] 下载失败: {e}", file=sys.stderr)
+            leftover = out.with_name(out.name + ".crdownload")
+            if leftover.exists():
+                print(f"    临时文件保留供检查: {leftover}", file=sys.stderr)
+            return 2
+        size_mb = written / 1024 / 1024
+        print(f"[+] 完成: {out}")
+        print(f"    大小: {size_mb:.2f} MB ({written:,} bytes)")
 
     # ─── 写入 history ──────────────────────────
     if not args.no_history:
         record = {
-            'aweme_id': aweme_id,
-            'title': title,
-            'method': succeeded_method or '',
-            'source_url': args.share[:500],
-            'parsed_url': video_url,
-            'output_path': str(out),
-            'size_bytes': str(written),
-            'downloaded_at': datetime.now().isoformat(timespec='seconds'),
-            'tikhub_cost_usd': '0.001' if succeeded_method == 'tikhub' else '0',
+            "aweme_id": aweme_id,
+            "title": title,
+            "method": succeeded_method or "",
+            "source_url": args.share[:500],
+            "parsed_url": video_url,
+            "output_path": str(out),
+            "size_bytes": str(written),
+            "downloaded_at": datetime.now().isoformat(timespec="seconds"),
+            "tikhub_cost_usd": "0.001" if succeeded_method == "tikhub" else "0",
         }
         try:
             _append_history(args.history_file, record)
@@ -689,5 +1205,5 @@ examples:
     return 0
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     sys.exit(main())

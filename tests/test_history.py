@@ -1,7 +1,7 @@
 """CSV history 管理的单元测试。"""
 
-import sys
 import csv
+import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -10,10 +10,10 @@ import pytest
 
 from douyin_download import (
     HISTORY_FIELDS,
+    _append_history,
+    _find_in_history,
     _load_history,
     _save_history,
-    _find_in_history,
-    _append_history,
 )
 
 
