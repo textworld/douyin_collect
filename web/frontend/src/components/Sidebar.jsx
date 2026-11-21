@@ -212,13 +212,21 @@ function SidebarFooter({ onRefresh }) {
   )
 }
 
-// Sidebar 底部快捷入口：设置 + 监控中心
+// Sidebar 底部快捷入口：统计 + 设置 + 监控中心
 function SidebarBottomNav() {
   const loc = useLocation()
   const onSettings = loc.pathname.startsWith('/settings')
   const onMonitor = loc.pathname.startsWith('/monitor')
+  const onStats = loc.pathname.startsWith('/stats')
   return (
     <div className="sidebar-bottom-nav">
+      <NavLink
+        to="/stats"
+        className={'sidebar-bottom-link' + (onStats ? ' active' : '')}
+      >
+        <span className="icon">📊</span>
+        <span className="label">统计</span>
+      </NavLink>
       <NavLink
         to="/settings/tokens"
         className={'sidebar-bottom-link' + (onSettings ? ' active' : '')}

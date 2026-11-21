@@ -131,6 +131,43 @@ def count_bookmarks_endpoint(
     return {"total": total}
 
 
+@router.get("/statistics")
+def bookmark_statistics_endpoint(
+    list_id: Annotated[int | None, Query()] = None,
+    type: Annotated[str | None, Query()] = None,
+    tag_id: Annotated[int | None, Query()] = None,
+    search: Annotated[str | None, Query()] = None,
+    method: Annotated[str | None, Query()] = None,
+    source_domain: Annotated[str | None, Query()] = None,
+    storage: Annotated[str | None, Query(pattern="^(cloud|local|none)$")] = None,
+    date_from: Annotated[str | None, Query()] = None,
+    date_to: Annotated[str | None, Query()] = None,
+    size_min: Annotated[int | None, Query(ge=0)] = None,
+    size_max: Annotated[int | None, Query(ge=0)] = None,
+    top_n: Annotated[int, Query(ge=1, le=50)] = 10,
+    _user: dict = Depends(auth.get_current_user),
+) -> dict:
+    """书签统计：数量 / 总时长 / 平均时长 / 时长分布 / 分组 / 最长 Top N。
+
+    支持与列表相同的筛选条件（不含 status——统计本身就要按状态分组看）。
+    """
+    return database.bookmark_statistics(
+        DB_PATH,
+        list_id=list_id,
+        type=type,
+        tag_id=tag_id,
+        search=search,
+        method=method,
+        source_domain=source_domain,
+        storage=storage,
+        date_from=date_from,
+        date_to=date_to,
+        size_min=size_min,
+        size_max=size_max,
+        top_n=top_n,
+    )
+
+
 @router.get("/facets")
 def bookmark_facets_endpoint(_user: dict = Depends(auth.get_current_user)) -> dict:
     """筛选器可选项：来源域名 / 解析方法 / 类型 / 日期与体积范围。"""

@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     oss_url        TEXT,                          -- 云端存储对象 key（如 videos/<aweme_id>.mp4）—— 不是预签名 URL
     local_released INTEGER NOT NULL DEFAULT 0,   -- 0=本地保留  1=已删除本地（OSS 已备份）
     released_at    TEXT,                          -- local_released=1 的时间戳
+    duration       INTEGER,                       -- 视频时长（秒），来自 aweme 元数据；NULL=未知
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE SET NULL
@@ -240,7 +241,7 @@ CREATE INDEX IF NOT EXISTS idx_sync_runs_status ON collection_sync_runs(status);
 
 # ─── Schema 版本号 ──────────────────────────────
 # 迁移必须递增，每次加新字段/表都要 bump
-CURRENT_SCHEMA_VERSION = 16
+CURRENT_SCHEMA_VERSION = 17
 
 # 迁移历史（version → 描述）
 MIGRATION_HISTORY = {
@@ -261,6 +262,7 @@ MIGRATION_HISTORY = {
     14: "collection_sync_runs.log_lines (JSON array of {ts,level,source,msg} for live UI streaming)",
     15: "collection_sync_runs.start_page + stopped_at (manual stop + starting page)",
     16: "app_settings table (global KV; download_method=tikhub|jiji262, agent fetches each task)",
+    17: "bookmarks.duration (视频时长，秒；统计用，来自 aweme 元数据)",
 }
 
 
@@ -474,6 +476,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE collection_sync_runs ADD COLUMN start_page INTEGER DEFAULT 1")
     if "stopped_at" not in run_sync_cols:
         conn.execute("ALTER TABLE collection_sync_runs ADD COLUMN stopped_at TEXT")
+
+    # v17: bookmarks.duration — 视频时长（秒）
+    #   统计用：总时长 / 平均时长 / 时长分布。
+    #   来源：收藏同步时的 aweme 元数据（video.duration，毫秒 → 秒）。
+    #   老数据为 NULL（未知），需要回填才有统计意义。
+    if "duration" not in cols:
+        conn.execute("ALTER TABLE bookmarks ADD COLUMN duration INTEGER")
 
     # v9: oss_settings 单行表
     conn.execute("""
@@ -939,6 +948,131 @@ def count_bookmarks_filtered(
         sql += " WHERE " + " AND ".join(where)
     with conn_ctx(db_path) as conn:
         return conn.execute(sql, params).fetchone()[0]
+
+
+def bookmark_statistics(
+    db_path: Path,
+    *,
+    list_id: int | None = None,
+    type: str | None = None,
+    tag_id: int | None = None,
+    search: str | None = None,
+    method: str | None = None,
+    source_domain: str | None = None,
+    storage: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    size_min: int | None = None,
+    size_max: int | None = None,
+    top_n: int = 10,
+) -> dict:
+    """书签统计（支持与列表相同的筛选条件）。
+
+    返回：
+      - counts        : 按 type 的数量 + total
+      - duration      : 总时长 / 平均 / 最长 / 中位 / 已知条数 / 覆盖率（秒）
+      - size          : 总体积（字节）/ 有体积数据的条数
+      - buckets       : 时长分布（<1min / 1-5min / 5-15min / 15-30min / >30min）
+      - by_method     : 按解析方法分组（数量 + 总时长）
+      - by_source     : 按来源域名分组（数量 + 总时长）
+      - longest       : 最长的 N 条（id / 标题 / 时长 / 大小）
+    """
+    where, params, need_job = _bookmark_filters(
+        list_id=list_id,
+        type=type,
+        tag_id=tag_id,
+        search=search,
+        method=method,
+        source_domain=source_domain,
+        storage=storage,
+        date_from=date_from,
+        date_to=date_to,
+        size_min=size_min,
+        size_max=size_max,
+    )
+    sql = "SELECT b.id, b.type, b.title, b.duration, b.content_size, b.method, b.source_domain FROM bookmarks b"
+    if need_job:
+        sql += _LATEST_JOB_JOIN
+    if tag_id is not None:
+        sql += " JOIN bookmark_tags bt ON bt.bookmark_id = b.id"
+        where.append("bt.tag_id = ?")
+        params.append(tag_id)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    with conn_ctx(db_path) as conn:
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["type"]] = counts.get(r["type"], 0) + 1
+    counts["total"] = len(rows)
+
+    durations = sorted(r["duration"] for r in rows if r["duration"] is not None and r["duration"] > 0)
+    total_duration = sum(durations)
+    known = len(durations)
+    median = durations[len(durations) // 2] if durations else 0
+
+    sizes = [r["content_size"] for r in rows if r["content_size"] is not None]
+    total_size = sum(sizes)
+
+    def bucket(lo, hi):
+        if lo == hi:
+            return sum(1 for d in durations if d == lo)
+        return sum(1 for d in durations if lo < d <= hi)
+
+    buckets = [
+        {"label": "< 1 分钟", "count": bucket(0, 60)},
+        {"label": "1 – 5 分钟", "count": bucket(60, 300)},
+        {"label": "5 – 15 分钟", "count": bucket(300, 900)},
+        {"label": "15 – 30 分钟", "count": bucket(900, 1800)},
+        {"label": "> 30 分钟", "count": sum(1 for d in durations if d > 1800)},
+    ]
+
+    def group(key):
+        out: dict[str, dict] = {}
+        for r in rows:
+            k = r.get(key) or "（未记录）"
+            g = out.setdefault(k, {"count": 0, "duration": 0})
+            g["count"] += 1
+            if r["duration"]:
+                g["duration"] += r["duration"]
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]["count"]))
+
+    longest = sorted(
+        (r for r in rows if r["duration"]),
+        key=lambda r: -r["duration"],
+    )[:top_n]
+
+    return {
+        "counts": counts,
+        "duration": {
+            "total": total_duration,
+            "avg": round(total_duration / known) if known else 0,
+            "median": median,
+            "max": max(durations) if durations else 0,
+            "known": known,
+            "unknown": len(rows) - known,
+            "coverage": round(known / len(rows), 4) if rows else 0.0,
+        },
+        "size": {
+            "total": total_size,
+            "known": len(sizes),
+            "unknown": len(rows) - len(sizes),
+        },
+        "buckets": buckets,
+        "by_method": group("method"),
+        "by_source": group("source_domain"),
+        "longest": [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "duration": r["duration"],
+                "size": r["content_size"],
+                "type": r["type"],
+            }
+            for r in longest
+        ],
+    }
 
 
 def bookmark_facets(db_path: Path) -> dict:
@@ -2033,6 +2167,26 @@ def clear_sync_logs(db_path: Path, run_id: int) -> None:
             "UPDATE collection_sync_runs SET log_lines = '[]' WHERE id = ?",
             (run_id,),
         )
+
+
+def find_bookmark_by_aweme_id(db_path: Path, aweme_id: str) -> dict | None:
+    """按 aweme_id 找书签（从 share / url 里正则取 15-22 位数字匹配）。
+
+    收藏同步回填时长时用：已存在的书签要补 duration。
+    """
+    import re
+
+    if not aweme_id:
+        return None
+    pat = re.compile(rf"\b{re.escape(str(aweme_id))}\b")
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute("SELECT * FROM bookmarks").fetchall()
+    for r in rows:
+        for field in ("share", "url"):
+            s = r[field]
+            if s and pat.search(s):
+                return dict(r)
+    return None
 
 
 def list_known_aweme_ids(db_path: Path, user_id: int | None = None) -> set[str]:

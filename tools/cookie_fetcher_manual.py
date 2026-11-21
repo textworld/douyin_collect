@@ -29,30 +29,30 @@ cookie_input = input("请粘贴 Cookie (直接按回车如果已保存): ").stri
 if cookie_input:
     import json
     from pathlib import Path
-    
+
     COOKIES_PATH = Path.home() / ".config" / "jiji262" / "cookies.json"
     COOKIES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    
+
     # 解析 Cookie
     cookies_dict = {}
     for item in cookie_input.split(';'):
         if '=' in item:
             name, value = item.strip().split('=', 1)
             cookies_dict[name] = value
-    
+
     # 保存
     cookies_data = {
         "cookies": [{"name": k, "value": v, "domain": ".douyin.com"} for k, v in cookies_dict.items()],
         "url": "https://www.douyin.com"
     }
-    
+
     with open(COOKIES_PATH, 'w', encoding='utf-8') as f:
         json.dump(cookies_data, f, ensure_ascii=False, indent=2)
-    
+
     print()
     print(f"✓ Cookie 已保存到：{COOKIES_PATH}")
     print(f"✓ Cookie 数量：{len(cookies_dict)}")
-    
+
     # 检查关键 Cookie
     required = {'msToken', 'ttwid', 'odin_tt', 'passport_csrf_token'}
     missing = required - set(cookies_dict.keys())

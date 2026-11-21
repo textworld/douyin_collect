@@ -3,6 +3,7 @@ import { AuthProvider, useAuth } from './contexts/AuthContext.jsx'
 import { SidebarProvider } from './contexts/SidebarContext.jsx'
 import LoginPage from './pages/LoginPage.jsx'
 import HomePage from './pages/HomePage.jsx'
+import StatisticsPage from './pages/StatisticsPage.jsx'
 import SettingsPage from './pages/SettingsPage.jsx'
 import JobsMonitorPage from './pages/JobsMonitorPage.jsx'
 import AgentsMonitorPage from './pages/AgentsMonitorPage.jsx'
@@ -45,6 +46,7 @@ function AppRoutes() {
 
       {/* 受保护路由 */}
       <Route path="/" element={<RequireAuth><HomePage /></RequireAuth>} />
+      <Route path="/stats" element={<RequireAuth><StatisticsPage /></RequireAuth>} />
       <Route path="/settings" element={<Navigate to="/settings/tokens" replace />} />
       <Route path="/settings/:tab" element={<RequireAuth><SettingsLayout><SettingsPage /></SettingsLayout></RequireAuth>} />
       <Route path="/monitor" element={<Navigate to="/monitor/jobs" replace />} />

@@ -315,6 +315,67 @@ def extract_aweme_id(item: dict[str, Any]) -> str | None:
     return None
 
 
+#: 时长字段 → 单位换算（1000 = 毫秒要除，1 = 已是秒）
+#:
+#: 抖音 aweme 里 ``video.duration`` 是毫秒；但有相当一部分条目该字段是 0
+#: （抖音没填），此时真实的视频长度落在 ``music.duration``（**秒**）——
+#: 因为视频配的音轨长度就是视频长度。实测两条路径都必要。
+_DURATION_FIELDS: tuple[tuple[tuple[str, ...], int], ...] = (
+    (("video", "duration"), 1000),
+    (("aweme_detail", "video", "duration"), 1000),
+    (("aweme_detail", "duration"), 1000),
+    (("aweme", "video", "duration"), 1000),
+    (("aweme", "duration"), 1000),
+    (("duration",), 1000),
+    (("music", "duration"), 1),
+    (("music", "video_duration"), 1000),
+)
+
+
+def extract_duration_seconds(item: dict[str, Any]) -> int | None:
+    """从 aweme item（抖音/TikHub 各种结构）里取视频时长（秒）。
+
+    兼容的结构：
+      - 抖音 aweme：``{"video": {"duration": 149816}}``
+      - TikHub 收藏列表：``{"aweme_id": ..., "video": {"duration": 149816}}``
+      - TikHub 单视频：``{"data": {"aweme_detail": {"video": {...}}}}``
+      - jiji262 collect：直接是 aweme 本体
+
+    单位按字段名区分（毫秒 / 秒），不做「大于 1000 就当毫秒」的猜测——
+    33 分钟以上的视频会被误判。
+    """
+    if not isinstance(item, dict):
+        return None
+
+    # TikHub 单视频响应包了一层 data.aweme_detail
+    roots: list[dict[str, Any]] = [item]
+    data = item.get("data")
+    if isinstance(data, dict):
+        roots.insert(0, data)
+        ad = data.get("aweme_detail")
+        if isinstance(ad, dict):
+            roots.insert(0, ad)
+
+    for root in roots:
+        for path, divisor in _DURATION_FIELDS:
+            cur: Any = root
+            for key in path:
+                if not isinstance(cur, dict):
+                    cur = None
+                    break
+                cur = cur.get(key)
+            if cur is None:
+                continue
+            try:
+                val = int(cur)
+            except (TypeError, ValueError):
+                continue
+            if val <= 0:
+                continue
+            return val // divisor if divisor > 1 and val >= divisor else val
+    return None
+
+
 def build_share_text(item: dict[str, Any]) -> str:
     """从单条 item 构造分享文本（含完整 URL），方便塞 bookmark.share。
 

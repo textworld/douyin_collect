@@ -60,6 +60,23 @@ def _check_stopped(db_path: Path, run_id: int) -> bool:
     except Exception:
         return False
 
+def _backfill_duration(db_path, aweme_id: str, duration: int, _log=None) -> bool:
+    """给「已存在但没记时长」的书签补上时长。
+
+    只在 duration 为空时写入（不覆盖已有值），避免反复同步时无谓写库。
+    """
+    try:
+        row = database.find_bookmark_by_aweme_id(db_path, aweme_id)
+        if not row or row.get("duration"):
+            return False
+        database.update_bookmark(db_path, row["id"], duration=duration)
+        return True
+    except Exception as e:
+        if _log:
+            _log("warn", f"  回填时长失败 aweme_id={aweme_id}: {e}")
+        return False
+
+
 def sync_collection(
     db_path: Path,
     download_dir: Path,
@@ -268,9 +285,14 @@ def _do_sync(
             page_failed += 1
             continue
         total_seen += 1
+        duration = tikhub_client.extract_duration_seconds(item)
         if aweme_id in known_ids:
             skipped_count += 1
             page_skipped += 1
+            # 已存在的书签：如果是「之前没记时长」，这次顺手补上
+            # （收藏同步是唯一能批量免费拿到 duration 的入口——aweme 元数据里自带）
+            if duration:
+                _backfill_duration(db_path, aweme_id, duration, _log)
             continue
 
         # 走已有 bookmark + download 链路
@@ -285,6 +307,7 @@ def _do_sync(
                 share=share,
                 method="jiji262",
                 source_domain="douyin.com",
+                duration=duration,
             )
             # 标记为已知 id（防本页内重复，也防后续页出现重复）
             known_ids.add(aweme_id)

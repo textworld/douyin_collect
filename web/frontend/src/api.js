@@ -75,6 +75,10 @@ export const api = {
     return request('/api/bookmarks/count?' + q.toString())
   },
   bookmarkFacets: () => request('/api/bookmarks/facets'),
+  bookmarkStatistics: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''))
+    return request('/api/bookmarks/statistics?' + q.toString())
+  },
   createBookmark: (body) => request('/api/bookmarks', { method: 'POST', body: JSON.stringify(body) }),
   patchBookmark: (id, body) => request(`/api/bookmarks/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteBookmark: (id) => request(`/api/bookmarks/${id}`, { method: 'DELETE' }),

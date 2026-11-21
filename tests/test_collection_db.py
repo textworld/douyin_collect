@@ -24,11 +24,13 @@ def db():
 
 
 def test_schema_version_bumped_to_15(db):
-    """数据库升级到 v15（同步任务起始页 + 停止时间）。"""
+    """新建库的 schema 版本应与 CURRENT_SCHEMA_VERSION 一致。"""
     from backend import database
     with database.conn_ctx(db) as conn:
         v = database._get_schema_version(conn)
-    assert v == 16, f"期望 CURRENT_SCHEMA_VERSION=16，实际 {v}"
+    assert v == database.CURRENT_SCHEMA_VERSION, (
+        f"期望 CURRENT_SCHEMA_VERSION={database.CURRENT_SCHEMA_VERSION}，实际 {v}"
+    )
 
 
 def test_new_tables_exist(db):

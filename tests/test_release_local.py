@@ -258,10 +258,11 @@ def test_bookmark_view_from_row_parses_local_released():
 
 
 def test_database_schema_version_is_15():
-    """schema 已升级到 15（start_page + stopped_at）。"""
+    """schema 版本与 MIGRATION_HISTORY 同步（每个版本都有记录）。"""
     db = _reload("backend.database")
-    assert db.CURRENT_SCHEMA_VERSION == 16
-    assert 15 in db.MIGRATION_HISTORY and 16 in db.MIGRATION_HISTORY
+    assert db.CURRENT_SCHEMA_VERSION == max(db.MIGRATION_HISTORY)
+    for v in range(1, db.CURRENT_SCHEMA_VERSION + 1):
+        assert v in db.MIGRATION_HISTORY, f"迁移历史里缺 v{v}"
 
 
 # ─── 5. oss.upload_to_oss 返回 key（不是 URL） ────────────────────────

@@ -47,7 +47,7 @@ def main() -> int:
     db_path = Path(args.db) if args.db else (ROOT / "web" / "backend" / "data" / "douyin.db")
     if not db_path.exists():
         print(f"[!] 找不到数据库：{db_path}", file=sys.stderr)
-        print(f"    提示：用 --db 指定，或检查 DOUYIN_WEB_DB 环境变量", file=sys.stderr)
+        print("    提示：用 --db 指定，或检查 DOUYIN_WEB_DB 环境变量", file=sys.stderr)
         return 1
 
     # 校验用户存在
@@ -78,7 +78,7 @@ def main() -> int:
     print(f"[✓] 用户 {args.username!r} (id={user_id}) 密码已重置")
     print(f"    算法: {hash_algo}")
     print(f"    数据库: {db_path}")
-    print(f"    提示: 旧的登录 cookie / token 会失效，需要重新登录")
+    print("    提示: 旧的登录 cookie / token 会失效，需要重新登录")
     return 0
 
 

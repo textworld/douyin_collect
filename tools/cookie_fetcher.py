@@ -4,9 +4,8 @@
 使用 playwright 自动获取抖音登录 Cookie
 """
 import json
-import os
 from pathlib import Path
-import playwright
+
 from playwright.sync_api import sync_playwright
 
 COOKIES_PATH = Path.home() / ".config" / "jiji262" / "cookies.json"
