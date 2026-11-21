@@ -50,6 +50,14 @@ Thumbs.db
 # Project-specific
 *.crdownload
 .history/
+node_modules/
+*.pid
+server.pid
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
 
 # Secrets — never commit
 *.key
