@@ -1,2 +1,8 @@
+# douyin_download.py CLI 依赖
+# 跨平台：
+#   - colorama: Windows 终端 ANSI 转义码（Linux/macOS 自带）
+#   - requests: HTTP 下载
+#   - tikhub:   官方 SDK（每下 0.001 USD）
 requests>=2.28
 tikhub>=2.1.0
+colorama>=0.4.6; sys_platform == "win32"

@@ -13,7 +13,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from .. import auth, database, oss as _oss
+from .. import auth, database
+from .. import oss as _oss
 from ..deps import DB_PATH
 from ..schemas import OssSettingsView, OssTestResult
 
@@ -90,7 +91,7 @@ def update_oss_settings(
         database.update_oss_settings(DB_PATH, data, updated_by=_user["username"])
         _oss.reload_from_db(DB_PATH)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"保存 OSS 配置失败: {e}")
+        raise HTTPException(status_code=500, detail=f"保存 OSS 配置失败: {e}") from e
 
     return get_oss_settings(_user=_user)
 

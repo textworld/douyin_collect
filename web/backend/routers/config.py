@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 
-from .. import auth, cdp
+from .. import auth, cdp, jobs
 from ..deps import DOWNLOAD_DIR
 from ..schemas import ConfigView
 
@@ -32,4 +32,5 @@ def get_config(_user: dict = Depends(auth.get_current_user)) -> ConfigView:
         oss_enabled=oss_provider is not None,
         oss_provider=oss_provider,
         oss_bucket=oss_bucket,
+        download_concurrency=jobs.get_download_concurrency(),
     )

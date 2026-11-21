@@ -21,10 +21,17 @@ def register_agent(
 ) -> AgentCreated:
     raw = auth.issue_api_token()
     database.create_agent(
-        DB_PATH, req.agent_id, user["id"], req.name, raw, meta=req.meta,
+        DB_PATH,
+        req.agent_id,
+        user["id"],
+        req.name,
+        raw,
+        meta=req.meta,
     )
     return AgentCreated(
-        id=req.agent_id, name=req.name, api_token=raw,
+        id=req.agent_id,
+        name=req.name,
+        api_token=raw,
         created_at=database.now(),
     )
 
@@ -91,24 +98,30 @@ def agent_task_result(
     payload: dict,
     user: dict = Depends(auth.get_current_user_or_token),
 ) -> dict:
-    database.update_task(DB_PATH, task_id,
+    # Agent 可以传 oss_key（推荐）或 oss_url（兼容）。存储到 bookmarks.oss_url
+    # 字段，语义为 object key（不是 URL）。
+    oss_value = payload.get("oss_key") or payload.get("oss_url")
+    database.update_task(
+        DB_PATH,
+        task_id,
         status=payload.get("status", "uploaded"),
         aweme_id=payload.get("aweme_id"),
         title=payload.get("title"),
         result_path=payload.get("result_path"),
         result_size=payload.get("result_size"),
-        oss_url=payload.get("oss_url"),
+        oss_url=oss_value,
         proxy_used=payload.get("proxy_used"),
         finished_at=database.now(),
     )
     t = database.get_task(DB_PATH, task_id)
     if t and t.get("bookmark_id"):
         database.update_bookmark(
-            DB_PATH, t["bookmark_id"],
+            DB_PATH,
+            t["bookmark_id"],
             title=payload.get("title"),
             content_path=payload.get("result_path"),
             content_size=payload.get("result_size"),
-            oss_url=payload.get("oss_url"),
+            oss_url=oss_value,
             source_domain="douyin.com",
         )
     return {"ok": True}
@@ -120,7 +133,9 @@ def agent_task_fail(
     payload: dict,
     user: dict = Depends(auth.get_current_user_or_token),
 ) -> dict:
-    database.update_task(DB_PATH, task_id,
+    database.update_task(
+        DB_PATH,
+        task_id,
         status="failed",
         error=str(payload.get("error", ""))[:500],
         finished_at=database.now(),
@@ -134,8 +149,14 @@ def agent_upload(
     file: UploadFile = File(...),
     user: dict = Depends(auth.get_current_user_or_token),
 ) -> dict:
-    """Agent 上传文件 → 服务端上传到 OSS。"""
+    """Agent 上传文件 → 服务端上传到 OSS。
+
+    返回 oss_key（object key）和 oss_url（已签名的临时访问 URL）。
+    Agent 上报任务结果时传 oss_key，服务端存在 bookmarks.oss_url。
+    如果 agent 自己要直接看这个文件，用 oss_url。
+    """
     from .. import oss as _oss
+
     if not _oss.oss_enabled():
         raise HTTPException(503, "OSS 未配置")
     tmp = Path(DOWNLOAD_DIR) / f".upload_{uuid.uuid4().hex}.bin"
@@ -146,10 +167,11 @@ def agent_upload(
                 if not chunk:
                     break
                 f.write(chunk)
-        url = _oss.upload_to_oss(tmp, remote_key=key)
-        if not url:
+        oss_key = _oss.upload_to_oss(tmp, remote_key=key)
+        if not oss_key:
             raise HTTPException(502, "OSS 上传失败")
-        return {"oss_url": url}
+        oss_url = _oss.generate_presigned_url(oss_key)
+        return {"oss_key": oss_key, "oss_url": oss_url}
     finally:
         if tmp.exists():
             tmp.unlink()
@@ -173,7 +195,12 @@ def create_task(
         raise HTTPException(400, "share 或 url 至少要有一个")
     payload = f'{{"method":"{req.method}","priority":{req.priority}}}'
     tid = database.create_download_task(
-        DB_PATH, share=req.share or "", url=req.url, method=req.method,
-        priority=req.priority, bookmark_id=req.bookmark_id, payload=payload,
+        DB_PATH,
+        share=req.share or "",
+        url=req.url,
+        method=req.method,
+        priority=req.priority,
+        bookmark_id=req.bookmark_id,
+        payload=payload,
     )
     return {"id": tid}

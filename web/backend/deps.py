@@ -15,9 +15,7 @@ WEB_DIR = APP_DIR.parent
 
 DATA_DIR = APP_DIR / "data"
 DB_PATH = Path(os.environ.get("DOUYIN_WEB_DB", DATA_DIR / "douyin.db"))
-DOWNLOAD_DIR = Path(
-    os.environ.get("DOUYIN_WEB_DOWNLOAD_DIR", Path.home() / "Downloads")
-)
+DOWNLOAD_DIR = Path(os.environ.get("DOUYIN_WEB_DOWNLOAD_DIR", Path.home() / "Downloads"))
 STATIC_DIR = WEB_DIR / "frontend" / "dist"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -40,3 +38,17 @@ def _parse_origins() -> list[str]:
 
 
 ALLOWED_ORIGINS: list[str] = _parse_origins()
+
+
+# ─── 本地磁盘释放策略 ──────────────────────────────
+# OSS 上传成功后是否删除本地文件（节省磁盘）。
+# 默认 ON（OSS 启用时）：上传成功 → 删除本地 → 后续访问走云端 / ASR 转写时临时拉回。
+# - 显式设 0/false/no/off 可关掉。
+# - 强制 ON 用 1/true/yes/on。
+#
+# 注意：不会上传失败时删本地（兜底保留原文件）；OSS 未启用时不删。
+def release_local_after_oss_enabled() -> bool:
+    raw = os.environ.get("DOUYIN_RELEASE_LOCAL_AFTER_OSS", "1").strip().lower()
+    if raw in ("0", "false", "no", "off", ""):
+        return False
+    return True  # 1 / true / yes / on / 其他非空值都视为开启

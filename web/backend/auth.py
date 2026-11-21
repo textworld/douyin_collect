@@ -10,7 +10,7 @@ import jwt
 from fastapi import Cookie, Header, HTTPException, status
 
 from . import database
-from .deps import DB_PATH
+from . import deps
 
 JWT_SECRET = os.environ.get("DOUYIN_WEB_JWT_SECRET") or os.urandom(32).hex()
 JWT_ALGO = "HS256"
@@ -94,7 +94,7 @@ def get_current_user(
     user_id = decode_token(dc_session)
     if not user_id:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "会话已过期")
-    user = database.get_user_by_id(DB_PATH, user_id)
+    user = database.get_user_by_id(deps.DB_PATH, user_id)
     if not user:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "用户不存在")
     return user
@@ -143,14 +143,14 @@ def get_current_user_or_token(
     if dc_session:
         user_id = decode_token(dc_session)
         if user_id:
-            user = database.get_user_by_id(DB_PATH, user_id)
+            user = database.get_user_by_id(deps.DB_PATH, user_id)
             if user:
                 return user
     # 然后 Bearer
     if authorization and authorization.lower().startswith("bearer "):
         raw = authorization[7:].strip()
         rec_hash = hash_token(raw)
-        record = database.get_api_token_by_hash(DB_PATH, rec_hash)
+        record = database.get_api_token_by_hash(deps.DB_PATH, rec_hash)
         if record:
             # token 是否过期
             if record.get("expires_at"):
@@ -161,16 +161,16 @@ def get_current_user_or_token(
                 except ValueError:
                     pass
             if _should_touch(record["id"]):
-                database.touch_api_token(DB_PATH, record["id"])
-            user = database.get_user_by_id(DB_PATH, record["user_id"])
+                database.touch_api_token(deps.DB_PATH, record["id"])
+            user = database.get_user_by_id(deps.DB_PATH, record["user_id"])
             if user:
                 return user
         # 检查 agent token（与 API token 是同一格式 "dct_..."）
-        agent = database.get_agent_by_token(DB_PATH, raw)
+        agent = database.get_agent_by_token(deps.DB_PATH, raw)
         if agent:
             if _should_touch(agent["id"]):
-                database.touch_agent(DB_PATH, agent["id"])
-            user = database.get_user_by_id(DB_PATH, agent["user_id"])
+                database.touch_agent(deps.DB_PATH, agent["id"])
+            user = database.get_user_by_id(deps.DB_PATH, agent["user_id"])
             if user:
                 # 加 agent_id 以便 endpoint 知道是 agent 请求
                 user["_agent_id"] = agent["id"]

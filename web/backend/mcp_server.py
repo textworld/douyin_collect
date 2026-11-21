@@ -179,7 +179,7 @@ def _call_tool(db_path, name: str, args: dict) -> Any:
             db_path,
             share=args["share"],
             type="video",
-            method="tikhub",
+            method="jiji262",
             source_domain="douyin.com",
         )
         if args.get("tags"):

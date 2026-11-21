@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -43,14 +44,16 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     favicon_url   TEXT,
     type          TEXT NOT NULL DEFAULT 'link',   -- link / video / note / image
     list_id       INTEGER,
-    content_path  TEXT,                          -- 本地文件路径（下载的视频/图片）
-    content_size  INTEGER,
-    share         TEXT,                          -- 原始分享文本（douyin 等）
-    method        TEXT,                          -- 解析方法
-    source_domain TEXT,                          -- 从 url 提取的域名
-    oss_url       TEXT,                          -- 云端存储 URL（七牛/S3 私有链接）
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
+    content_path   TEXT,                          -- 本地文件路径（下载的视频/图片）
+    content_size   INTEGER,
+    share          TEXT,                          -- 原始分享文本（douyin 等）
+    method         TEXT,                          -- 解析方法
+    source_domain  TEXT,                          -- 从 url 提取的域名
+    oss_url        TEXT,                          -- 云端存储对象 key（如 videos/<aweme_id>.mp4）—— 不是预签名 URL
+    local_released INTEGER NOT NULL DEFAULT 0,   -- 0=本地保留  1=已删除本地（OSS 已备份）
+    released_at    TEXT,                          -- local_released=1 的时间戳
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
     FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE SET NULL
 );
 
@@ -187,12 +190,57 @@ CREATE TABLE IF NOT EXISTS oss_settings (
     updated_at   TEXT,
     updated_by   TEXT
 );
+
+-- ─── v10: 抖音 Cookie 加密存储（收藏同步用）──────────
+-- 一个用户可存多条 Cookie（多账号），label 用于区分。
+CREATE TABLE IF NOT EXISTS douyin_cookies (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL,
+    label        TEXT NOT NULL,                 -- "主号" / "工作号" 等
+    nickname     TEXT,                          -- 抖音昵称（首次同步后回填）
+    sec_uid      TEXT,                          -- 抖音 sec_uid（首次同步后回填）
+    encrypted    BLOB NOT NULL,                 -- fernet 加密后的 cookie 原文
+    cookie_len   INTEGER NOT NULL,              -- 原文字符串长度（脱敏显示用）
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    last_used    TEXT,                          -- 上次用来同步的时间
+    last_sync    TEXT,                          -- 上次成功同步时间
+    UNIQUE (user_id, label),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_cookies_user ON douyin_cookies(user_id);
+
+-- ─── v10: 收藏同步任务 ────────────────────────────
+CREATE TABLE IF NOT EXISTS collection_sync_runs (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL,
+    cookie_id      INTEGER NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'pending',  -- pending/running/done/failed
+    cursor         INTEGER DEFAULT 0,
+    max_pages      INTEGER DEFAULT 5,
+    count_per_page INTEGER DEFAULT 20,
+    total_seen     INTEGER DEFAULT 0,
+    new_count      INTEGER DEFAULT 0,
+    skipped_count  INTEGER DEFAULT 0,
+    failed_count   INTEGER DEFAULT 0,
+    last_cursor    INTEGER,
+    logs           TEXT,                             -- JSON 数组（每页一行摘要）
+    error          TEXT,                             -- 顶层错误
+    payload        TEXT,                             -- JSON 额外参数
+    created_at     TEXT NOT NULL,
+    started_at     TEXT,
+    finished_at    TEXT,
+    FOREIGN KEY (user_id)   REFERENCES users(id)        ON DELETE CASCADE,
+    FOREIGN KEY (cookie_id) REFERENCES douyin_cookies(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_sync_runs_user   ON collection_sync_runs(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sync_runs_status ON collection_sync_runs(status);
 """
 
 
 # ─── Schema 版本号 ──────────────────────────────
 # 迁移必须递增，每次加新字段/表都要 bump
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 16
 
 # 迁移历史（version → 描述）
 MIGRATION_HISTORY = {
@@ -201,10 +249,18 @@ MIGRATION_HISTORY = {
     3: "M2: agents + download_tasks",
     4: "M3: transcripts",
     5: "bookmarks.oss_url",
+    5.1: "oss_url: full URL → object key (presigned URLs regenerated on demand)",
+    12: "jobs.full_error + agent_report endpoint (full stack + subprocess output for debugging)",
     6: "bookmarks.transcript_status + transcript_id",
     7: "extra indexes (bookmarks.updated/source, jobs.bookmark)",
     8: "jobs.started_at + finished_at + job_logs table (monitor page)",
     9: "oss_settings table (OSS config from .env → DB)",
+    10: "douyin_cookies + collection_sync_runs tables (TikHub fetch_user_collection_videos)",
+    11: "bookmarks.local_released + released_at (release local after OSS upload)",
+    13: "bookmarks.media_items (JSON list of {path,size,oss_url,...}) for galleries; type=gallery",
+    14: "collection_sync_runs.log_lines (JSON array of {ts,level,source,msg} for live UI streaming)",
+    15: "collection_sync_runs.start_page + stopped_at (manual stop + starting page)",
+    16: "app_settings table (global KV; download_method=tikhub|jiji262, agent fetches each task)",
 }
 
 
@@ -214,6 +270,26 @@ def _now() -> str:
 
 # Public alias
 now = _now
+
+
+# ─── app_settings (v16) ─────────────────────────────────────
+def get_app_setting(db_path: Path, key: str, default: str | None = None) -> str | None:
+    """读取 app_settings 表里的一个值。"""
+    with conn_ctx(db_path) as conn:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?", (key,)
+        ).fetchone()
+    return row["value"] if row else default
+
+
+def set_app_setting(db_path: Path, key: str, value: str) -> None:
+    """设置 app_settings 表里的一个值（INSERT OR REPLACE）。"""
+    with conn_ctx(db_path) as conn:
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
 
 
 @contextmanager
@@ -260,7 +336,12 @@ def transaction(db_path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def init_db(db_path: Path) -> None:
-    """初始化数据库 + 迁移 + 恢复 stuck jobs."""
+    """初始化数据库 + 迁移 + 恢复 stuck jobs.
+
+    注意：_migrate_oss_urls_to_keys 不在这里调 —— 它需要在 OSS 配置加载后跑
+    （需要 _bucket() 才能正确提取 key）。调用方必须在 lifespan 里 reload_from_db
+    后显式调用。
+    """
     with conn_ctx(db_path) as conn:
         conn.executescript(SCHEMA)
         _ensure_migration_table(conn)
@@ -279,6 +360,7 @@ def _recover_stuck_jobs(conn: sqlite3.Connection) -> None:
     )
     if cur.rowcount:
         import sys
+
         print(f"[db] recovered {cur.rowcount} stuck jobs", file=sys.stderr, flush=True)
 
 
@@ -296,9 +378,7 @@ def _ensure_migration_table(conn: sqlite3.Connection) -> None:
 def _get_schema_version(conn: sqlite3.Connection) -> int:
     """读取当前 schema 版本。表不存在则返 0（表示需要全初始化）。"""
     try:
-        row = conn.execute(
-            "SELECT MAX(version) AS v FROM schema_version"
-        ).fetchone()
+        row = conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
         return int(row["v"] or 0)
     except sqlite3.OperationalError:
         return 0
@@ -312,6 +392,41 @@ def _set_schema_version(conn: sqlite3.Connection, version: int) -> None:
     )
 
 
+def _migrate_oss_urls_to_keys(db_path: Path) -> int:
+    """把历史 oss_url (完整预签名 URL) 提取成 object key。
+
+    幂等：已以 http:// 开头的才转；不是 http(s) 头的（key 形式）跳过。
+    只在 OSS 启用时跑（需要 bucket 配置来识别 path 中的 bucket 前缀）。
+    返回转换的行数。
+    """
+    try:
+        from . import oss as _oss
+    except ImportError:
+        return 0
+    if not _oss.oss_enabled():
+        return 0
+    converted = 0
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute("SELECT id, oss_url FROM bookmarks WHERE oss_url IS NOT NULL").fetchall()
+        for bid, url in rows:
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                continue
+            key = _oss.extract_remote_key(url)
+            if key and key != url:
+                conn.execute(
+                    "UPDATE bookmarks SET oss_url = ? WHERE id = ?",
+                    (key, bid),
+                )
+                converted += 1
+    if converted:
+        print(
+            f"[migrate] oss_url → key: 转换了 {converted} 条历史记录",
+            file=sys.stderr,
+            flush=True,
+        )
+    return converted
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     """简单迁移：给老库补新字段。"""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(bookmarks)")}
@@ -322,12 +437,43 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "transcript_id" not in cols:
         conn.execute("ALTER TABLE bookmarks ADD COLUMN transcript_id INTEGER REFERENCES transcripts(id)")
 
+    # v11: 本地磁盘释放标记（OSS 上传成功后按需删除本地文件）
+    if "local_released" not in cols:
+        conn.execute("ALTER TABLE bookmarks ADD COLUMN local_released INTEGER NOT NULL DEFAULT 0")
+    if "released_at" not in cols:
+        conn.execute("ALTER TABLE bookmarks ADD COLUMN released_at TEXT")
+
     # v8: jobs 表加 started_at / finished_at（计算耗时用）
     job_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
     if "started_at" not in job_cols:
         conn.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT")
     if "finished_at" not in job_cols:
         conn.execute("ALTER TABLE jobs ADD COLUMN finished_at TEXT")
+    # v12: jobs.full_error — 完整错误报告（traceback + subprocess stdout/stderr）
+    # 与 jobs.error 区别：error 是顶层错误信息，full_error 是供排查的完整上下文
+    if "full_error" not in job_cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN full_error TEXT")
+
+    # v13: bookmarks.media_items — gallery / 图集额外图片存储（JSON 列表）
+    # 形如 [{path,size,oss_url,local_released,released_at,mime}, ...]
+    # 第一张图（封面）仍存 content_path/content_size/oss_url，与 video 保持一致
+    # type='gallery' 的书签才填这列
+    if "media_items" not in cols:
+        conn.execute("ALTER TABLE bookmarks ADD COLUMN media_items TEXT")
+
+    # v14: collection_sync_runs.log_lines — live 执行日志（同步任务运行中可在 UI 看到）
+    # 形如 [{ts, level, source, msg}, ...]，source: collection/tikhub/jiji262_collect
+    run_sync_cols = {r[1] for r in conn.execute("PRAGMA table_info(collection_sync_runs)")}
+    if "log_lines" not in run_sync_cols:
+        conn.execute("ALTER TABLE collection_sync_runs ADD COLUMN log_lines TEXT DEFAULT '[]'")
+
+    # v15: collection_sync_runs.start_page + stopped_at
+    #   start_page: 从第几页开始同步（1-indexed；0/null = 默认从第 1 页）
+    #   stopped_at: 手动停止的时间戳；非空表示该任务是被用户取消的
+    if "start_page" not in run_sync_cols:
+        conn.execute("ALTER TABLE collection_sync_runs ADD COLUMN start_page INTEGER DEFAULT 1")
+    if "stopped_at" not in run_sync_cols:
+        conn.execute("ALTER TABLE collection_sync_runs ADD COLUMN stopped_at TEXT")
 
     # v9: oss_settings 单行表
     conn.execute("""
@@ -346,22 +492,86 @@ def _migrate(conn: sqlite3.Connection) -> None:
         )
     """)
 
+    # v10: 加密 Cookie 存储 + 收藏同步任务表
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS douyin_cookies (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id      INTEGER NOT NULL,
+            label        TEXT NOT NULL,
+            nickname     TEXT,
+            sec_uid      TEXT,
+            encrypted    BLOB NOT NULL,
+            cookie_len   INTEGER NOT NULL,
+            created_at   TEXT NOT NULL,
+            updated_at   TEXT NOT NULL,
+            last_used    TEXT,
+            last_sync    TEXT,
+            UNIQUE (user_id, label),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    """)
+
+    # v16: app_settings KV 表
+    # 存储全局设置（不跟 user 绑定）。agent 每次拉任务前调
+    # GET /api/settings/<key> 拉最新值，不缓存。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+    # 默认 download_method=jiji262
+    cur = conn.execute(
+        "SELECT 1 FROM app_settings WHERE key='download_method' LIMIT 1"
+    ).fetchone()
+    if cur is None:
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('download_method', ?)",
+            ('jiji262',),
+        )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cookies_user ON douyin_cookies(user_id)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS collection_sync_runs (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id        INTEGER NOT NULL,
+            cookie_id      INTEGER NOT NULL,
+            status         TEXT NOT NULL DEFAULT 'pending',
+            cursor         INTEGER DEFAULT 0,
+            max_pages      INTEGER DEFAULT 5,
+            count_per_page INTEGER DEFAULT 20,
+            total_seen     INTEGER DEFAULT 0,
+            new_count      INTEGER DEFAULT 0,
+            skipped_count  INTEGER DEFAULT 0,
+            failed_count   INTEGER DEFAULT 0,
+            last_cursor    INTEGER,
+            logs           TEXT,
+            error          TEXT,
+            payload        TEXT,
+            created_at     TEXT NOT NULL,
+            started_at     TEXT,
+            finished_at    TEXT,
+            FOREIGN KEY (user_id)   REFERENCES users(id)        ON DELETE CASCADE,
+            FOREIGN KEY (cookie_id) REFERENCES douyin_cookies(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sync_runs_user   ON collection_sync_runs(user_id, created_at DESC)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_runs_status ON collection_sync_runs(status)")
+
 
 # ─── users ────────────────────────────────────────────────────
 
+
 def get_user_by_username(db_path: Path, username: str) -> dict | None:
     with conn_ctx(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE username = ?", (username,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
         return dict(row) if row else None
 
 
 def get_user_by_id(db_path: Path, user_id: int) -> dict | None:
     with conn_ctx(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM users WHERE id = ?", (user_id,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return dict(row) if row else None
 
 
@@ -374,6 +584,22 @@ def create_user(db_path: Path, username: str, password_hash: str) -> int:
         return cur.lastrowid
 
 
+def get_user_id_by_username(db_path: Path, username: str) -> int | None:
+    """根据用户名取 id（不存在返 None）。"""
+    with conn_ctx(db_path) as conn:
+        row = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        return row["id"] if row else None
+
+
+def update_user_password(db_path: Path, user_id: int, password_hash: str) -> None:
+    """重置密码（被 tools/reset_admin_password.py 等恢复场景调用）。"""
+    with conn_ctx(db_path) as conn:
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (password_hash, user_id),
+        )
+
+
 def count_users(db_path: Path) -> int:
     with conn_ctx(db_path) as conn:
         return conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
@@ -381,19 +607,16 @@ def count_users(db_path: Path) -> int:
 
 # ─── lists ────────────────────────────────────────────────────
 
+
 def list_lists(db_path: Path) -> list[dict]:
     with conn_ctx(db_path) as conn:
-        rows = conn.execute(
-            "SELECT * FROM lists ORDER BY sort_order, id"
-        ).fetchall()
+        rows = conn.execute("SELECT * FROM lists ORDER BY sort_order, id").fetchall()
         return [dict(r) for r in rows]
 
 
 def get_list(db_path: Path, list_id: int) -> dict | None:
     with conn_ctx(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM lists WHERE id = ?", (list_id,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM lists WHERE id = ?", (list_id,)).fetchone()
         return dict(row) if row else None
 
 
@@ -429,6 +652,7 @@ def count_bookmarks_by_list(db_path: Path) -> dict[int, int]:
 
 
 # ─── tags ─────────────────────────────────────────────────────
+
 
 def list_tags(db_path: Path) -> list[dict]:
     with conn_ctx(db_path) as conn:
@@ -485,6 +709,7 @@ def count_bookmarks_by_tag(db_path: Path) -> dict[int, int]:
 
 
 # ─── bookmarks ────────────────────────────────────────────────
+
 
 def list_bookmarks(
     db_path: Path,
@@ -544,9 +769,13 @@ def _tags_for_bookmarks(db_path: Path, bookmark_ids: list[int]) -> dict[int, lis
         rows = conn.execute(sql, bookmark_ids).fetchall()
     out: dict[int, list[dict]] = {bid: [] for bid in bookmark_ids}
     for r in rows:
-        out[r["bookmark_id"]].append({
-            "id": r["id"], "name": r["name"], "color": r["color"],
-        })
+        out[r["bookmark_id"]].append(
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "color": r["color"],
+            }
+        )
     return out
 
 
@@ -563,18 +792,113 @@ def count_bookmarks(
     sql += " GROUP BY type"
     with conn_ctx(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
-    out = {"link": 0, "video": 0, "note": 0, "image": 0, "total": 0}
+    out = {"link": 0, "video": 0, "note": 0, "image": 0, "gallery": 0, "total": 0}
     for r in rows:
         out[r["type"]] = r["n"]
         out["total"] += r["n"]
     return out
 
 
+def count_status_breakdown(
+    db_path: Path,
+    *,
+    type: str | None = None,
+    list_id: int | None = None,
+    tag_id: int | None = None,
+    search: str | None = None,
+) -> dict[str, int]:
+    """按「下载状态」统计 video/gallery 书签数。
+
+    状态定义（与前端 BookmarkCard.computeStatus 一致）：
+      - cloud       : oss_url IS NOT NULL（canonical 副本在云上）
+      - local       : oss_url IS NULL AND content_path IS NOT NULL（仅本地有文件）
+      - downloading : 有 status IN ('running','pending') 的 download job
+      - failed      : 没 content，最近一条 download job status='failed'
+      - pending     : 没 content，也无 active/failed job
+      - idle        : 非视频/图集
+
+    Returns: {"cloud": N, "local": N, "downloading": N, "failed": N, "pending": N,
+              "media_total": N, "total": N}
+
+    ``media_total`` 是视频+图集总数（不含 link/note/image），``total`` 是同 filter 下全部书签数。
+    """
+    where: list[str] = []
+    params: list = []
+    if list_id is not None:
+        where.append("b.list_id = ?")
+        params.append(list_id)
+    if type:
+        where.append("b.type = ?")
+        params.append(type)
+    if search:
+        where.append("(b.title LIKE ? OR b.description LIKE ? OR b.url LIKE ?)")
+        like = f"%{search}%"
+        params.extend([like, like, like])
+
+    base_sql = "SELECT b.id, b.type, b.oss_url, b.content_path, b.local_released FROM bookmarks b"
+    if tag_id is not None:
+        base_sql += " JOIN bookmark_tags bt ON bt.bookmark_id = b.id"
+        where.append("bt.tag_id = ?")
+        params.append(tag_id)
+    if where:
+        base_sql += " WHERE " + " AND ".join(where)
+
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute(base_sql, params).fetchall()
+
+    if not rows:
+        return {
+            "cloud": 0, "local": 0, "downloading": 0, "failed": 0, "pending": 0,
+            "media_total": 0, "total": 0,
+        }
+
+    # 收集 media 类型 id，一次查 jobs
+    media_ids = [r["id"] for r in rows if r["type"] in ("video", "gallery")]
+    latest_job_by_bm: dict[int, str] = {}
+    if media_ids:
+        placeholders = ",".join("?" * len(media_ids))
+        sql_jobs = f"""
+            SELECT j.bookmark_id, j.status, j.created_at
+            FROM jobs j
+            WHERE j.bookmark_id IN ({placeholders})
+              AND j.kind = 'download'
+            ORDER BY j.created_at DESC
+        """
+        with conn_ctx(db_path) as conn2:
+            for r in conn2.execute(sql_jobs, media_ids).fetchall():
+                bid = r["bookmark_id"]
+                if bid not in latest_job_by_bm:  # ORDER BY DESC, first hit = newest
+                    latest_job_by_bm[bid] = r["status"]
+
+    out = {
+        "cloud": 0, "local": 0, "downloading": 0, "failed": 0, "pending": 0,
+        "media_total": 0, "total": 0,
+    }
+    for r in rows:
+        out["total"] += 1
+        if r["type"] not in ("video", "gallery"):
+            continue
+        out["media_total"] += 1
+        bid = r["id"]
+        last_job = latest_job_by_bm.get(bid)
+        # 优先级：downloading > cloud > local > failed > pending
+        # cloud 仅看 oss_url；不再用 local_released 区分 cloud/local
+        if last_job in ("running", "pending"):
+            out["downloading"] += 1
+        elif r["oss_url"]:
+            out["cloud"] += 1
+        elif r["content_path"]:
+            out["local"] += 1
+        elif last_job == "failed":
+            out["failed"] += 1
+        else:
+            out["pending"] += 1
+    return out
+
+
 def get_bookmark(db_path: Path, bookmark_id: int) -> dict | None:
     with conn_ctx(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM bookmarks WHERE id = ?", (bookmark_id,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (bookmark_id,)).fetchone()
         if not row:
             return None
         b = dict(row)
@@ -589,9 +913,7 @@ def create_bookmark(db_path: Path, **fields) -> int:
     cols = ", ".join(fields.keys())
     placeholders = ", ".join(f":{k}" for k in fields)
     with conn_ctx(db_path) as conn:
-        cur = conn.execute(
-            f"INSERT INTO bookmarks ({cols}) VALUES ({placeholders})", fields
-        )
+        cur = conn.execute(f"INSERT INTO bookmarks ({cols}) VALUES ({placeholders})", fields)
         return cur.lastrowid
 
 
@@ -627,6 +949,7 @@ def set_bookmark_tags(db_path: Path, bookmark_id: int, tag_names: list[str]) -> 
 
 # ─── jobs ─────────────────────────────────────────────────────
 
+
 def create_job(db_path: Path, job: dict) -> None:
     now = _now()
     with conn_ctx(db_path) as conn:
@@ -655,9 +978,16 @@ def get_job(db_path: Path, job_id: str) -> dict | None:
         return dict(row) if row else None
 
 
-def list_jobs(db_path: Path, limit: int = 50, status: str | None = None,
-              kind: str | None = None) -> list[dict]:
-    """列出 jobs。可选过滤 status/kind。"""
+def list_jobs(
+    db_path: Path, limit: int = 50, status: str | None = None, kind: str | None = None
+) -> list[dict]:
+    """列出 jobs。可选过滤 status/kind。
+
+    排序顺序：同状态内按 created_at DESC，**不同状态间**按下面优先级：
+        running > pending > failed > done > 其它
+    原因：monitor 页面只返前 200 条，按 created_at 排会让一批刚入队的
+    pending 把仍进行的 running 挤到看不见。
+    """
     where: list[str] = []
     params: list = []
     if status:
@@ -669,15 +999,46 @@ def list_jobs(db_path: Path, limit: int = 50, status: str | None = None,
     sql = "SELECT * FROM jobs"
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY created_at DESC LIMIT ?"
+    # 状态优先级：running=0, pending=1, failed=2, done=3, 其它=4
+    sql += (
+        " ORDER BY "
+        " CASE status "
+        "  WHEN 'running' THEN 0 "
+        "  WHEN 'pending' THEN 1 "
+        "  WHEN 'failed' THEN 2 "
+        "  WHEN 'done' THEN 3 "
+        "  ELSE 4 "
+        " END, "
+        " created_at DESC LIMIT ?"
+    )
     params.append(limit)
     with conn_ctx(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
 
-def append_job_log(db_path: Path, job_id: str, message: str,
-                   level: str = "info") -> None:
+def count_jobs_by_status(
+    db_path: Path, kind: str | None = None
+) -> dict[str, int]:
+    """返回 {status: count}，反映全表（不限 limit）的状态分布。
+
+    用途：JobsMonitorPage 需要看到全数据库的状态计数，而不只是当前
+    分页里的 500 条。
+    """
+    with conn_ctx(db_path) as conn:
+        if kind:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS n FROM jobs WHERE kind = ? GROUP BY status",
+                (kind,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+            ).fetchall()
+    return {r["status"]: r["n"] for r in rows}
+
+
+def append_job_log(db_path: Path, job_id: str, message: str, level: str = "info") -> None:
     """追加一行 job 日志（监控页 /jobs/{id}/logs）。"""
     with conn_ctx(db_path) as conn:
         conn.execute(
@@ -686,11 +1047,128 @@ def append_job_log(db_path: Path, job_id: str, message: str,
         )
 
 
+def bookmarks_with_failed_download_jobs(db_path: Path) -> list[dict]:
+    """查出有 ``status='failed'`` 且 ``kind='download'`` job 的书签（去重）。
+
+    返回 ``[{bookmark_id, failed_count, last_failed_at, last_job_id}, ...]``
+    按最近失败时间降序。
+    """
+    sql = """
+        SELECT
+            bookmark_id,
+            COUNT(*)        AS failed_count,
+            MAX(created_at) AS last_failed_at,
+            (SELECT id FROM jobs j2
+              WHERE j2.bookmark_id = j.bookmark_id
+                AND j2.kind = 'download'
+                AND j2.status = 'failed'
+              ORDER BY j2.created_at DESC LIMIT 1) AS last_job_id
+        FROM jobs j
+        WHERE kind = 'download' AND status = 'failed' AND bookmark_id IS NOT NULL
+        GROUP BY bookmark_id
+        ORDER BY last_failed_at DESC
+    """
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
+
+def bookmarks_with_active_download_job(db_path: Path) -> set[int]:
+    """返回有 running / pending download job 的 bookmark_id 集合。"""
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT bookmark_id FROM jobs
+            WHERE kind = 'download'
+              AND status IN ('running', 'pending')
+              AND bookmark_id IS NOT NULL
+            """
+        ).fetchall()
+        return {r["bookmark_id"] for r in rows}
+
+
+def bookmarks_with_any_download_job(db_path: Path) -> set[int]:
+    """返回有任何一条 download job (任意状态) 的 bookmark_id 集合。
+
+    用于服务启动时过滤：只对「从未尝试过下载」的 video bookmark 入队。
+    避免对已失败过的 bookmark 重入队列（这些会让 jiji262 刷屏失败）。
+    失败过的 bookmark 需要用户在 monitor 页面手动点重试。
+    """
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT bookmark_id FROM jobs
+            WHERE kind = 'download'
+              AND bookmark_id IS NOT NULL
+            """
+        ).fetchall()
+        return {r["bookmark_id"] for r in rows}
+
+
+def list_bookmarks_undownloaded(db_path: Path, limit: int = 100) -> list[dict]:
+    """返回所有「未下载过」的视频 bookmark（oss_url 为空），按 id 倒序。
+
+    用途：服务启动时需查找哪些 video 没上传过 OSS，需要补下载 job。
+    不是「未下载」状态才返回（bookmarks 表无 status 字段；依赖 oss_url 是否为空）。
+
+    Args:
+        limit: 最多返回多少条；传 0 或负数表示不限制。
+    """
+    with conn_ctx(db_path) as conn:
+        if limit and limit > 0:
+            rows = conn.execute(
+                """
+                SELECT id, type, url, share, title, method, oss_url
+                FROM bookmarks
+                WHERE type = 'video'
+                  AND (oss_url IS NULL OR oss_url = '')
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, type, url, share, title, method, oss_url
+                FROM bookmarks
+                WHERE type = 'video'
+                  AND (oss_url IS NULL OR oss_url = '')
+                ORDER BY id DESC
+                """,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def latest_download_job_status(db_path: Path, bookmark_ids: list[int]) -> dict[int, str]:
+    """返回 {bookmark_id: 最新一条 download job 的 status}。
+
+    未找到任何 download job 的 bookmark 不会出现。
+
+    用 ``ROWID`` 作为"哪条最新"的判断（而不是 ``created_at``）——
+    因为 ``create_job`` 里同一秒会插多条 job，``created_at`` 一致时退到 ``ROWID``。
+    """
+    if not bookmark_ids:
+        return {}
+    placeholders = ",".join("?" * len(bookmark_ids))
+    sql = f"""
+        SELECT bookmark_id, status FROM (
+            SELECT bookmark_id, status, ROW_NUMBER() OVER (
+                PARTITION BY bookmark_id ORDER BY ROWID DESC
+            ) AS rn
+            FROM jobs
+            WHERE kind = 'download' AND bookmark_id IN ({placeholders})
+        ) WHERE rn = 1
+    """
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute(sql, bookmark_ids).fetchall()
+    return {r["bookmark_id"]: r["status"] for r in rows}
+
+
 def list_job_logs(db_path: Path, job_id: str, limit: int = 2000) -> list[dict]:
     with conn_ctx(db_path) as conn:
         rows = conn.execute(
-            "SELECT id, job_id, level, message, ts FROM job_logs "
-            "WHERE job_id = ? ORDER BY id ASC LIMIT ?",
+            "SELECT id, job_id, level, message, ts FROM job_logs WHERE job_id = ? ORDER BY id ASC LIMIT ?",
             (job_id, limit),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -708,10 +1186,33 @@ def delete_job(db_path: Path, job_id: str) -> None:
         conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
 
+def delete_jobs_by_status(db_path: Path, status: str, kind: str | None = None) -> int:
+    """批量删除指定 status 的 jobs（含日志），返回删除条数。
+
+    用于「一键清理 failed jobs」类运维操作；不可用于 pending / running。
+    """
+    with conn_ctx(db_path) as conn:
+        if kind:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE status = ? AND kind = ?",
+                (status, kind),
+            )
+        else:
+            cur = conn.execute("DELETE FROM jobs WHERE status = ?", (status,))
+        return cur.rowcount
+
+
 # ─── API Tokens (M1) ─────────────────────────────────────────
 
-def create_api_token(db_path: Path, user_id: int, name: str, token_hash: str,
-                     scopes: str = "read,write", expires_at: str | None = None) -> int:
+
+def create_api_token(
+    db_path: Path,
+    user_id: int,
+    name: str,
+    token_hash: str,
+    scopes: str = "read,write",
+    expires_at: str | None = None,
+) -> int:
     with conn_ctx(db_path) as conn:
         cur = conn.execute(
             "INSERT INTO api_tokens (user_id, name, token_hash, scopes, expires_at, created_at) "
@@ -723,9 +1224,7 @@ def create_api_token(db_path: Path, user_id: int, name: str, token_hash: str,
 
 def get_api_token_by_hash(db_path: Path, token_hash: str) -> dict | None:
     with conn_ctx(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM api_tokens WHERE token_hash = ?", (token_hash,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM api_tokens WHERE token_hash = ?", (token_hash,)).fetchone()
         return dict(row) if row else None
 
 
@@ -751,8 +1250,10 @@ def touch_api_token(db_path: Path, token_id: int) -> None:
 
 # ─── Agents (M2) ─────────────────────────────────────────────
 
-def create_agent(db_path: Path, agent_id: str, user_id: int, name: str,
-                 api_token: str, meta: str | None = None) -> None:
+
+def create_agent(
+    db_path: Path, agent_id: str, user_id: int, name: str, api_token: str, meta: str | None = None
+) -> None:
     with conn_ctx(db_path) as conn:
         conn.execute(
             "INSERT INTO agents (id, user_id, name, api_token, meta, last_seen, created_at) "
@@ -771,8 +1272,7 @@ def list_agents(db_path: Path, user_id: int) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def list_agents_extended(db_path: Path, user_id: int,
-                         online_threshold_sec: int = 60) -> list[dict]:
+def list_agents_extended(db_path: Path, user_id: int, online_threshold_sec: int = 60) -> list[dict]:
     """agents 表 JOIN 最新一条 active download_task，返回监控页需要的字段。
 
     额外字段：
@@ -806,6 +1306,7 @@ def list_agents_extended(db_path: Path, user_id: int,
         ).fetchall()
     # 计算 online（不在 SQL 里是为了用 Python 时间、避免时区问题）
     import time as _time
+
     now_ts = _time.time()
     out = []
     for r in rows:
@@ -815,6 +1316,7 @@ def list_agents_extended(db_path: Path, user_id: int,
             try:
                 # last_seen 是 ISO8601，例如 "2026-09-19T03:32:11+00:00"
                 from datetime import datetime
+
                 last = datetime.fromisoformat(d["last_seen"]).timestamp()
                 online = (now_ts - last) <= online_threshold_sec
             except Exception:
@@ -836,18 +1338,22 @@ def touch_agent(db_path: Path, agent_id: str) -> None:
 
 def get_agent_by_token(db_path: Path, api_token: str) -> dict | None:
     with conn_ctx(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM agents WHERE api_token = ?", (api_token,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM agents WHERE api_token = ?", (api_token,)).fetchone()
         return dict(row) if row else None
 
 
 # ─── Download Tasks (M2) ─────────────────────────────────────
 
-def create_download_task(db_path: Path, share: str, url: str | None = None,
-                         method: str = "tikhub", priority: int = 0,
-                         bookmark_id: int | None = None,
-                         payload: str | None = None) -> int:
+
+def create_download_task(
+    db_path: Path,
+    share: str,
+    url: str | None = None,
+    method: str = "jiji262",
+    priority: int = 0,
+    bookmark_id: int | None = None,
+    payload: str | None = None,
+) -> int:
     with conn_ctx(db_path) as conn:
         cur = conn.execute(
             "INSERT INTO download_tasks "
@@ -876,9 +1382,7 @@ def claim_next_task(db_path: Path, agent_id: str) -> dict | None:
                 (agent_id, _now(), _now(), row["id"]),
             )
             conn.execute("COMMIT")
-            row = conn.execute(
-                "SELECT * FROM download_tasks WHERE id = ?", (row["id"],)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM download_tasks WHERE id = ?", (row["id"],)).fetchone()
             return dict(row) if row else None
         except Exception:
             conn.execute("ROLLBACK")
@@ -919,15 +1423,19 @@ def list_tasks(db_path: Path, status: str | None = None, limit: int = 50) -> lis
 
 # ─── Transcripts (M3) ────────────────────────────────────────
 
-def upsert_transcript(db_path: Path, bookmark_id: int, provider: str,
-                      text: str, language: str = "auto",
-                      segments: str | None = None,
-                      duration: float | None = None) -> int:
+
+def upsert_transcript(
+    db_path: Path,
+    bookmark_id: int,
+    provider: str,
+    text: str,
+    language: str = "auto",
+    segments: str | None = None,
+    duration: float | None = None,
+) -> int:
     """插入或更新书签的转写结果，返回 id。"""
     with conn_ctx(db_path) as conn:
-        existing = conn.execute(
-            "SELECT id FROM transcripts WHERE bookmark_id = ?", (bookmark_id,)
-        ).fetchone()
+        existing = conn.execute("SELECT id FROM transcripts WHERE bookmark_id = ?", (bookmark_id,)).fetchone()
         if existing:
             conn.execute(
                 "UPDATE transcripts SET provider = ?, language = ?, text = ?, "
@@ -952,20 +1460,26 @@ def upsert_transcript(db_path: Path, bookmark_id: int, provider: str,
 
 def get_transcript(db_path: Path, bookmark_id: int) -> dict | None:
     with conn_ctx(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM transcripts WHERE bookmark_id = ?", (bookmark_id,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM transcripts WHERE bookmark_id = ?", (bookmark_id,)).fetchone()
         return dict(row) if row else None
 
 
 # ─── OSS Settings（单行表 id=1）───────────────────────────
 
+
 def _oss_default_row() -> dict:
     return {
-        "id": 1, "enabled": 0, "provider": None, "bucket": None,
-        "region": None, "endpoint_url": None, "domain": None,
-        "access_key": None, "secret_key": None,
-        "updated_at": None, "updated_by": None,
+        "id": 1,
+        "enabled": 0,
+        "provider": None,
+        "bucket": None,
+        "region": None,
+        "endpoint_url": None,
+        "domain": None,
+        "access_key": None,
+        "secret_key": None,
+        "updated_at": None,
+        "updated_by": None,
     }
 
 
@@ -991,7 +1505,16 @@ def update_oss_settings(db_path: Path, data: dict, updated_by: str | None = None
     data 键：enabled(bool|int), provider, bucket, region, endpoint_url, domain, access_key, secret_key。
     传入 None 会清空字段；未传字段保持原值。
     """
-    allowed = {"enabled", "provider", "bucket", "region", "endpoint_url", "domain", "access_key", "secret_key"}
+    allowed = {
+        "enabled",
+        "provider",
+        "bucket",
+        "region",
+        "endpoint_url",
+        "domain",
+        "access_key",
+        "secret_key",
+    }
     payload = {k: v for k, v in data.items() if k in allowed and v is not None}
     if not payload:
         return
@@ -1017,3 +1540,285 @@ def delete_oss_settings_access_keys(db_path: Path) -> None:
     """清除 access_key / secret_key（保留其他配置字段）。"""
     with conn_ctx(db_path) as conn:
         conn.execute("UPDATE oss_settings SET access_key = NULL, secret_key = NULL WHERE id = 1")
+
+
+# ─── v10: 抖音 Cookie 加密存储 ─────────────────────────────
+
+
+def create_cookie(
+    db_path: Path,
+    user_id: int,
+    label: str,
+    encrypted: bytes,
+    cookie_len: int,
+    nickname: str | None = None,
+    sec_uid: str | None = None,
+) -> int:
+    """新增一条 Cookie（label 在同一 user 内唯一，重复则抛 ValueError）。
+
+    encrypted 是 fernet 加密后的密文（bytes）。
+    """
+    if not label.strip():
+        raise ValueError("label 不能为空")
+    now = _now()
+    with transaction(db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO douyin_cookies "
+            "(user_id, label, nickname, sec_uid, encrypted, cookie_len, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, label.strip(), nickname, sec_uid, encrypted, cookie_len, now, now),
+        )
+        return cur.lastrowid
+
+
+def get_cookie(db_path: Path, cookie_id: int, user_id: int | None = None) -> dict | None:
+    """拿一条 Cookie 记录（含密文）。
+
+    user_id 不为空时做隔离校验（防止越权访问别人的 cookie）。
+    """
+    sql = "SELECT * FROM douyin_cookies WHERE id = ?"
+    params: list = [cookie_id]
+    if user_id is not None:
+        sql += " AND user_id = ?"
+        params.append(user_id)
+    with conn_ctx(db_path) as conn:
+        row = conn.execute(sql, params).fetchone()
+        return dict(row) if row else None
+
+
+def list_cookies(db_path: Path, user_id: int) -> list[dict]:
+    """列出某用户的所有 Cookie（不含密文，只返回元数据）。"""
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, label, nickname, sec_uid, cookie_len, "
+            "       created_at, updated_at, last_used, last_sync "
+            "FROM douyin_cookies WHERE user_id = ? ORDER BY created_at DESC",
+            (user_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_cookie(
+    db_path: Path,
+    cookie_id: int,
+    user_id: int,
+    *,
+    encrypted: bytes | None = None,
+    cookie_len: int | None = None,
+    label: str | None = None,
+    nickname: str | None = None,
+    sec_uid: str | None = None,
+) -> None:
+    """更新 Cookie。至少传一个字段才生效。"""
+    fields: dict = {}
+    if encrypted is not None:
+        fields["encrypted"] = encrypted
+    if cookie_len is not None:
+        fields["cookie_len"] = cookie_len
+    if label is not None:
+        fields["label"] = label.strip()
+    if nickname is not None:
+        fields["nickname"] = nickname
+    if sec_uid is not None:
+        fields["sec_uid"] = sec_uid
+    if not fields:
+        return
+    fields["updated_at"] = _now()
+    set_clause = ", ".join(f"{k} = :{k}" for k in fields)
+    fields["id"] = cookie_id
+    fields["user_id"] = user_id
+    with conn_ctx(db_path) as conn:
+        cur = conn.execute(
+            f"UPDATE douyin_cookies SET {set_clause} WHERE id = :id AND user_id = :user_id",
+            fields,
+        )
+        if cur.rowcount == 0:
+            raise LookupError(f"cookie {cookie_id} not found or not owned by user {user_id}")
+
+
+def touch_cookie_used(db_path: Path, cookie_id: int) -> None:
+    """更新 last_used = now（每次同步启动时调）。"""
+    with conn_ctx(db_path) as conn:
+        conn.execute(
+            "UPDATE douyin_cookies SET last_used = ? WHERE id = ?",
+            (_now(), cookie_id),
+        )
+
+
+def mark_cookie_synced(
+    db_path: Path,
+    cookie_id: int,
+    nickname: str | None = None,
+    sec_uid: str | None = None,
+) -> None:
+    """同步成功后更新 last_sync + 昵称/sec_uid（如果返回了）。"""
+    fields: dict = {"last_sync": _now()}
+    if nickname:
+        fields["nickname"] = nickname
+    if sec_uid:
+        fields["sec_uid"] = sec_uid
+    set_clause = ", ".join(f"{k} = :{k}" for k in fields)
+    fields["id"] = cookie_id
+    with conn_ctx(db_path) as conn:
+        conn.execute(f"UPDATE douyin_cookies SET {set_clause} WHERE id = :id", fields)
+
+
+def delete_cookie(db_path: Path, cookie_id: int, user_id: int) -> bool:
+    """删除 Cookie（同步任务靠外键 CASCADE 一并删）。"""
+    with conn_ctx(db_path) as conn:
+        cur = conn.execute(
+            "DELETE FROM douyin_cookies WHERE id = ? AND user_id = ?",
+            (cookie_id, user_id),
+        )
+        return cur.rowcount > 0
+
+
+# ─── v10: 收藏同步任务 ──────────────────────────────────────
+
+
+def create_sync_run(
+    db_path: Path,
+    user_id: int,
+    cookie_id: int,
+    max_pages: int = 5,
+    count_per_page: int = 20,
+    cursor: int = 0,
+    start_page: int = 1,
+    payload: str | None = None,
+) -> int:
+    now = _now()
+    with conn_ctx(db_path) as conn:
+        cur = conn.execute(
+            "INSERT INTO collection_sync_runs "
+            "(user_id, cookie_id, status, cursor, max_pages, count_per_page, "
+            "start_page, payload, created_at, log_lines) "
+            "VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, '[]')",
+            (user_id, cookie_id, cursor, max_pages, count_per_page,
+             start_page, payload, now),
+        )
+        return cur.lastrowid
+
+
+def get_sync_run(db_path: Path, run_id: int, user_id: int | None = None) -> dict | None:
+    sql = "SELECT * FROM collection_sync_runs WHERE id = ?"
+    params: list = [run_id]
+    if user_id is not None:
+        sql += " AND user_id = ?"
+        params.append(user_id)
+    with conn_ctx(db_path) as conn:
+        row = conn.execute(sql, params).fetchone()
+        return dict(row) if row else None
+
+
+def list_sync_runs(db_path: Path, user_id: int, limit: int = 50) -> list[dict]:
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM collection_sync_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_sync_run(db_path: Path, run_id: int, **fields) -> None:
+    if not fields:
+        return
+    set_clause = ", ".join(f"{k} = :{k}" for k in fields)
+    fields["id"] = run_id
+    with conn_ctx(db_path) as conn:
+        conn.execute(f"UPDATE collection_sync_runs SET {set_clause} WHERE id = :id", fields)
+
+
+def stop_sync_run(db_path: Path, run_id: int, user_id: int) -> bool:
+    """手动停止一个 sync_run（仅 pending/running 可停）。
+
+    返回 True 表示成功标记停止，False 表示任务不存在 / 不是当前用户 / 已停 / 已终态。
+
+    真正的终止动作由 collection._do_sync 在每次写日志 / 翻页时
+    检查 stopped_at 字段决定，所以这是个「软停」标记，不是 SIGKILL。
+    """
+    now = _now()
+    with conn_ctx(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE collection_sync_runs "
+            "SET stopped_at = ?, status = 'failed', "
+            "finished_at = COALESCE(finished_at, ?) "
+            "WHERE id = ? AND user_id = ? AND status IN ('pending', 'running')",
+            (now, now, run_id, user_id),
+        )
+        return cur.rowcount > 0
+
+
+def append_sync_log(
+    db_path: Path,
+    run_id: int,
+    level: str,
+    source: str,
+    msg: str,
+) -> None:
+    """追加一条执行日志到 sync_run。供 UI 实时轮询看进度。
+
+    存储格式：JSON 数组，每条元素 ``{"ts", "level", "source", "msg"}``。
+    内部用「读 → append → 写」同一把锁（conn_ctx 是 _lock 全局），不会撞到并发。
+    消息太长 (> 4000 字符) 会截断，避免 row 膨胀。
+    """
+    import json as _json
+
+    safe_msg = msg if len(msg) <= 4000 else msg[:4000] + "…"
+    entry = {
+        "ts": _now(),
+        "level": (level or "info").lower(),
+        "source": (source or "collection")[:32],
+        "msg": safe_msg,
+    }
+    with conn_ctx(db_path) as conn:
+        row = conn.execute(
+            "SELECT log_lines FROM collection_sync_runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        if not row:
+            return
+        try:
+            lines = _json.loads(row["log_lines"] or "[]")
+        except (TypeError, ValueError):
+            lines = []
+        if not isinstance(lines, list):
+            lines = []
+        lines.append(entry)
+        # 上限 500 条，避免无限增长
+        if len(lines) > 500:
+            lines = lines[-500:]
+        conn.execute(
+            "UPDATE collection_sync_runs SET log_lines = ? WHERE id = ?",
+            (_json.dumps(lines, ensure_ascii=False), run_id),
+        )
+
+
+def clear_sync_logs(db_path: Path, run_id: int) -> None:
+    """重置 sync_run 的日志数组（启动新一轮同步时调）。"""
+    with conn_ctx(db_path) as conn:
+        conn.execute(
+            "UPDATE collection_sync_runs SET log_lines = '[]' WHERE id = ?",
+            (run_id,),
+        )
+
+
+def list_known_aweme_ids(db_path: Path, user_id: int | None = None) -> set[str]:
+    """返回系统中所有已知 19 位数字 ID（用于增量去重）。
+
+    系统是单用户设计，bookmarks 不带 user_id 列，所以这里忽略参数。
+    用 SQL 提取（避免全量 load 到 Python）。share 字段里的纯数字也兜一下。
+    """
+    import re
+
+    pat = re.compile(r"\b(\d{15,22})\b")
+    out: set[str] = set()
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute("SELECT share FROM bookmarks", ()).fetchall()
+        for r in rows:
+            s = r["share"]
+            if not s:
+                continue
+            m = pat.search(s)
+            if m:
+                out.add(m.group(1))
+    return out
