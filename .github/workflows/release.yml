@@ -1,0 +1,226 @@
+name: Release
+
+# 触发条件：
+#   - 推送到 main 分支 → 打 latest 标签
+#   - 推送 v*.*.* tag → 打 vX.Y.Z / vX.Y / vX 三级语义版本标签
+#   - 手动触发 (workflow_dispatch) → 可指定版本 + 是否包含 linux/386
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag (e.g. v1.2.3). Leave empty to push as latest."
+        required: false
+        type: string
+      include_386:
+        description: "Include linux/386 (slow build, rarely needed)"
+        required: false
+        type: boolean
+        default: false
+
+# 防止多个 release 同时跑
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write   # 写 ghcr.io
+  id-token: none
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}   # 例如 textworld/douyin-collect
+
+jobs:
+  # ─── 计算标签 ────────────────────────────────
+  meta:
+    name: Compute tags
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.set-tags.outputs.tags }}
+      labels: ${{ steps.set-tags.outputs.labels }}
+      is_release: ${{ steps.set-tags.outputs.is_release }}
+      include_386: ${{ steps.set-tags.outputs.include_386 }}
+    steps:
+      - id: set-tags
+        run: |
+          # 判断是否 tag 触发（v*.*.*）
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            IS_RELEASE="true"
+            VERSION="${GITHUB_REF#refs/tags/}"
+            TAGS="${VERSION},${VERSION%.*},${VERSION%%.*}"
+          # 判断是否 workflow_dispatch 指定了版本
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            IS_RELEASE="true"
+            VERSION="${{ inputs.version }}"
+            # 自动剥 v 前缀
+            VERSION="${VERSION#v}"
+            TAGS="v${VERSION},v${VERSION%.*},v${VERSION%%.*}"
+          # main 分支推 latest
+          else
+            IS_RELEASE="false"
+            TAGS="latest"
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          DATE="$(date -u +%Y%m%d)"
+          TAGS="${TAGS},sha-${SHORT_SHA},${DATE}"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "labels=" >> "$GITHUB_OUTPUT"
+          echo "is_release=${IS_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Computed tags: ${TAGS}"
+          echo "Is release: ${IS_RELEASE}"
+
+          # 386 默认关闭，除非手动指定
+          if [[ "${{ inputs.include_386 }}" == "true" ]]; then
+            INCLUDE_386="true"
+          else
+            INCLUDE_386="false"
+          fi
+          echo "include_386=${INCLUDE_386}" >> "$GITHUB_OUTPUT"
+
+  # ─── 构建并推送镜像（默认 amd64 + arm64）──────────
+  docker:
+    name: Build & push (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        # 默认两个主流架构
+        platform:
+          - linux/amd64
+          - linux/arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: ${{ needs.meta.outputs.tags }}
+          labels: ${{ needs.meta.outputs.labels }}
+          flavor: |
+            latest=auto
+            prefix=sha-,onlatest,suffix=-{{date .Format "20060102"}}
+
+      - name: Build & push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
+          provenance: false          # 减小镜像元数据
+
+      - name: Verify manifest
+        if: matrix.platform == 'linux/amd64' && github.event_name != 'pull_request'
+        run: |
+          echo "验证 ghcr.io 多架构 manifest ..."
+          echo ""
+          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${GITHUB_SHA::7} 2>/dev/null | head -40 || echo "(imagetools 未安装，跳过)"
+
+  # ─── 可选：linux/386 构建（手动触发）───────────────
+  docker-386:
+    name: Build & push linux/386
+    runs-on: ubuntu-latest
+    needs: meta
+    # 只在手动触发且勾选 include_386 时跑
+    if: github.event_name == 'workflow_dispatch' && inputs.include_386 == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: ${{ needs.meta.outputs.tags }}
+          flavor: latest=auto
+
+      - name: Build & push linux/386
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/386
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}-i386
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+
+  # ─── 推 tag 后自动创建 GitHub Release ──────────
+  release-notes:
+    name: Create GitHub release
+    runs-on: ubuntu-latest
+    needs: [meta, docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate changelog
+        id: changelog
+        run: |
+          PREV_TAG=$(git tag --sort=-version:refname | grep -E '^v[0-9]' | sed -n '2p' || echo "")
+          if [ -z "$PREV_TAG" ]; then
+            # 首个 tag → 全部提交
+            RANGE="$GITHUB_SHA"
+          else
+            RANGE="${PREV_TAG}..${GITHUB_SHA}"
+          fi
+          echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## 🐳 Docker Image
+
+            ```bash
+            docker pull ghcr.io/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+            ```
+
+            多平台镜像支持 `linux/amd64` 和 `linux/arm64`。
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') }}

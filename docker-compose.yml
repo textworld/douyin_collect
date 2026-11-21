@@ -1,0 +1,29 @@
+version: "3.9"
+
+services:
+  web:
+    build: .
+    image: textworld/douyin-collect:latest
+    container_name: douyin-collect
+    restart: unless-stopped
+    ports:
+      - "9700:9700"
+    volumes:
+      - db-data:/data/db
+      - downloads:/data/downloads
+      - .env:/app/.env:ro    # 挂载云存储凭据
+    environment:
+      - PORT=9700
+      - DOUYIN_WEB_JWT_SECRET=${DOUYIN_WEB_JWT_SECRET:-}
+      # OSS 上传成功后是否删除本地文件（默认 1=删除，0=保留）
+      - DOUYIN_RELEASE_LOCAL_AFTER_OSS=${DOUYIN_RELEASE_LOCAL_AFTER_OSS:-1}
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:9700/api/auth/status')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  db-data:
+  downloads:
