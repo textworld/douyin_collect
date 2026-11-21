@@ -49,6 +49,19 @@ from .routers import (
 # ─── 启动 / 关闭 ─────────────────────────────────────
 
 
+def _start_backup_scheduler() -> None:
+    """启动每日定时备份线程（幂等，模块内有 _scheduler_started 保护）。
+
+    备份内容 = DB 一致性快照 + fernet.key，上传到 OSS 的 backups/ 前缀。
+    """
+    from . import backup
+
+    try:
+        backup.start_scheduler(DB_PATH)
+    except Exception as e:
+        print(f"[lifespan] 定时备份启动失败（不影响主服务）：{e}", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 启动：初始化 DB + OSS 配置行（DB 优先，若存在则覆盖 .env 快照）
@@ -63,6 +76,9 @@ async def lifespan(app: FastAPI):
     _enqueue_undownloaded_bookmarks()
     # 启动后台守护线程：定时扫描 pending jobs，对「未启动 worker」的重新触发
     _start_pending_jobs_watcher()
+    # 启动每日定时备份（默认 UTC 19:00 = 北京时间次日 03:00，保留最近 30 份）
+    # 之前漏接了，导致自动备份停摆了一个月（OSS 上最新备份还是 9/17 的）
+    _start_backup_scheduler()
     yield
     # 关闭：停掉 pending-jobs-watcher，避免关闭后线程继续扫库
     # （生产：uvicorn reload / 优雅退出时不留后台线程；测试：TestClient

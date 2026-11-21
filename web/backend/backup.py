@@ -30,18 +30,67 @@ def _now_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
 
+def _snapshot_db(db_path: Path) -> Path | None:
+    """用 SQLite backup API 生成**一致性快照**。
+
+    为什么不能直接 tar 活库：
+    服务在跑时 DB 可能正在写（WAL 模式下写进 -wal 文件），tar 边读边改会
+    得到撕裂的快照 —— 恢复时才发现坏库就晚了。backup API 会等写事务结束，
+    产出一个自洽的副本。
+
+    返回临时文件路径（调用方负责清理），失败返回 None。
+    """
+    import sqlite3
+    import tempfile
+
+    try:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="dc_backup_"))
+        snapshot = tmp_dir / db_path.name
+        src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(snapshot))
+        try:
+            with dst:
+                src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        return snapshot
+    except Exception as e:
+        print(f"[backup] 生成一致性快照失败（退回直接打包）：{e}", flush=True)
+        return None
+
+
 def _make_tar(db_path: Path, dist_dir: Path | None) -> bytes:
+    """打包备份内容。
+
+    内容：
+      - data/<db>       —— 一致性快照（不是活库）
+      - data/fernet.key —— Cookie 加密密钥（**必须带上**，否则恢复后
+                           douyin_cookies 全部解不开）
+      - dist/           —— 前端构建产物（可选，可重新构建）
+    """
     buf = io.BytesIO()
+    snapshot = _snapshot_db(db_path)
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        # 数据库
-        if db_path.is_file():
+        # 数据库（优先用一致性快照）
+        if snapshot is not None:
+            tar.add(snapshot, arcname=f"data/{db_path.name}")
+        elif db_path.is_file():
             tar.add(db_path, arcname=f"data/{db_path.name}")
-        for aux in (db_path.parent / f"{db_path.name}-wal", db_path.parent / f"{db_path.name}-shm"):
-            if aux.is_file():
-                tar.add(aux, arcname=f"data/{aux.name}")
-        # 前端 dist（可重建，跳过）
+            for aux in (db_path.parent / f"{db_path.name}-wal", db_path.parent / f"{db_path.name}-shm"):
+                if aux.is_file():
+                    tar.add(aux, arcname=f"data/{aux.name}")
+        # 加密密钥
+        key_file = db_path.parent / "fernet.key"
+        if key_file.is_file():
+            tar.add(key_file, arcname="data/fernet.key")
+        # 前端 dist（可重建，默认跳过）
         if dist_dir and dist_dir.is_dir():
             tar.add(dist_dir, arcname="dist")
+    if snapshot is not None:
+        import shutil
+
+        shutil.rmtree(snapshot.parent, ignore_errors=True)
     return buf.getvalue()
 
 
@@ -90,10 +139,12 @@ def restore_backup(db_path: Path, key: str, dist_dir: Path | None = None) -> Non
     buf = io.BytesIO(blob)
     with tarfile.open(fileobj=buf, mode="r:gz") as tar:
         for m in tar.getmembers():
+            # filter="data"：拒绝绝对路径/软链等越界写入（Python 3.14 起是默认行为，
+            # 这里显式加上，避免旧版本 Python 上被恶意 tar 覆盖任意文件）
             if m.name.startswith("data/"):
-                tar.extract(m, path=db_path.parent.parent)
+                tar.extract(m, path=db_path.parent.parent, filter="data")
             elif m.name.startswith("dist/") and dist_dir:
-                tar.extract(m, path=dist_dir.parent.parent)
+                tar.extract(m, path=dist_dir.parent.parent, filter="data")
 
 
 def _cleanup_old() -> None:
