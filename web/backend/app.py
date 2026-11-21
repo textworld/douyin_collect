@@ -64,7 +64,10 @@ async def lifespan(app: FastAPI):
     # 启动后台守护线程：定时扫描 pending jobs，对「未启动 worker」的重新触发
     _start_pending_jobs_watcher()
     yield
-    # 关闭：暂无
+    # 关闭：停掉 pending-jobs-watcher，避免关闭后线程继续扫库
+    # （生产：uvicorn reload / 优雅退出时不留后台线程；测试：TestClient
+    #   退出后 watcher 不会泄漏到下一个测试的临时 DB）
+    _WATCHER_STOP_EVENT.set()
 
 
 def _resume_pending_jobs() -> None:

@@ -329,7 +329,11 @@ def test_process_video_download_overrides_with_global_method(tmp_path, monkeypat
     called = {"jiji262": 0}
 
     def fake_jiji262(*args, **kwargs):
-        called["jiji262"] += 1
+        # 只统计本测试自己的 job（args = db_path, download_dir, job_id, ...）。
+        # 早前测试泄漏的 worker 线程可能在 monkeypatch 活跃期间撞进来，
+        # 但它们的 job_id 不同，不属于本测试的断言范围。
+        if args[2] == "test_job":
+            called["jiji262"] += 1
         return None
 
     monkeypatch.setattr(jobs_mod, "_process_video_download_jiji262", fake_jiji262)
@@ -370,7 +374,11 @@ def test_process_video_download_respects_jiji262_global(tmp_path, monkeypatch):
     called = {"jiji262": 0}
 
     def spy_jiji262(*args, **kwargs):
-        called["jiji262"] += 1
+        # 只统计本测试自己的 job（args = db_path, download_dir, job_id, ...）。
+        # 早前测试泄漏的 worker 线程可能在 monkeypatch 活跃期间撞进来，
+        # 但它们的 job_id 不同，不属于本测试的断言范围。
+        if args[2] == "test_job":
+            called["jiji262"] += 1
         return None  # 不真跑
 
     monkeypatch.setattr(jobs_mod, "_process_video_download_jiji262", spy_jiji262)

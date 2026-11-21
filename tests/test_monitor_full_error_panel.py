@@ -76,7 +76,7 @@ def test_built_bundle_contains_full_error_string():
     assert 'open' in bundle_text, "bundle 里没有 open 属性，面板可能不会默认展开"
 
 
-def test_jobs_router_returns_full_error_in_api():
+def test_jobs_router_returns_full_error_in_api(monkeypatch):
     """API 必须返回 full_error 字段（回归）。"""
     import shutil
     import tempfile
@@ -88,24 +88,26 @@ def test_jobs_router_returns_full_error_in_api():
 
     from fastapi.testclient import TestClient
 
+    from web.backend import app as app_module
     from web.backend import auth, database, deps
-    from web.backend.app import app
     from web.backend.routers import jobs as jobs_router
 
     tmp = Path(tempfile.mkdtemp(prefix="full_err_panel_"))
     db_path = tmp / "test.db"
     database.init_db(db_path)
 
-    # 改 DB_PATH
-    for mod in (deps, jobs_router):
-        mod.DB_PATH = db_path
+    # 改 DB_PATH —— 用 monkeypatch 保证测试结束后还原。
+    # 直接赋值会在测试结束后残留，把后续测试指向已删除的 tmp 目录
+    # （典型症状：后续测试报 "no such table"）。
+    for mod in (deps, jobs_router, app_module):
+        monkeypatch.setattr(mod, "DB_PATH", db_path)
 
     try:
         # 创建用户 + 登录
         uid = database.create_user(db_path, "tester", auth.hash_password("test123"))
         token = auth.make_token(user_id=uid)
 
-        client = TestClient(app)
+        client = TestClient(app_module.app)
         client.cookies.set(auth.COOKIE_NAME, token)
 
         # 创建失败 job + full_error

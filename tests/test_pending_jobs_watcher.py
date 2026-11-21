@@ -289,9 +289,14 @@ def test_scan_falls_back_to_jiji262_for_unknown_method(patched_db, monkeypatch):
     assert captured.get("method") == "jiji262"
 
 
-def test_periodic_resume_supports_graceful_exit():
-    """_periodic_resume_pending_jobs 应该响应 _WATCHER_STOP_EVENT。"""
+def test_periodic_resume_supports_graceful_exit(patched_db):
+    """_periodic_resume_pending_jobs 应该响应 _WATCHER_STOP_EVENT。
+
+    必须挂 patched_db：否则循环会扫到机器真实 DB，把真实 pending job
+    派生成真下载线程（泄漏风暴 + 网络副作用）。
+    """
     from backend import app as app_mod
+    db, database = patched_db
 
     app_mod._WATCHER_STOP_EVENT.clear()
 
