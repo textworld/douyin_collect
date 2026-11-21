@@ -92,6 +92,34 @@ export TIKHUB_API_KEY="tk-xxxxxxxxxxxx"
 
 我们用 `playwm → play` 替换拿到无水印 URL。
 
+**douyin_web.fetch_user_collection_videos(cookie, max_cursor, counts)**
+
+- 计费：$0.001 / 次
+- 用途：拉取某个用户的收藏作品列表（需要用户自己的网页版抖音 Cookie）
+- 鉴权：调用 API 需要 TikHub key；接口本身**要求用户 cookie**
+- 响应结构：
+  ```json
+  {
+    "status_code": 200,
+    "aweme_list": [
+      {
+        "aweme_id": "7251234567890123456",
+        "desc": "收藏的视频标题",
+        "share_url": "https://v.douyin.com/xxx/",
+        "video": {"play_addr": {"url_list": ["..."]}},
+        "author": {"nickname": "...", "sec_uid": "..."}
+      },
+      ...
+    ],
+    "cursor": 20,           // 下次翻页传 max_cursor=20
+    "has_more": 1           // 0/1
+  }
+  ```
+- 使用场景：增量同步个人收藏
+  1. 用户在 web 设置页粘 cookie（Fernet 加密存 DB）
+  2. 后台 worker 解密 cookie，调本端点翻页
+  3. 按 `aweme_id` 与已有 bookmarks 去重，对新条目调 `fetch_one_video` 下载
+
 ## 为什么不用 fetch_video_by_share_url
 
 - 那个端点要先解析短链（再调一次 redirect）
@@ -124,6 +152,10 @@ tikhub user usage              # 当日用量
 2. **抖音接口可能短期返回 403** —— SDK 默认 `max_retries=3` + 指数退避，可以直接利用。
 3. **TIKHUB_API_KEY 没设 且 文件也没有** —— 报错并给出三步修复说明，不会静默扣费或用错 key。
 4. **国内 IP 反而有时更慢** —— TikHub 服务器在哪没明确，但实测国内/海外都能用。
+5. **fetch_user_collection_videos 必须带用户 cookie** —— 不是带 TikHub cookie，是带**抖音网页版 cookie**（含 odin_token / sid / uid_tt 等）。
+   Cookie 失效（401/403/302）要立刻终止同步，避免浪费后续 API 调用。
+6. **抖音 cookie 包含登录态，等同于账号密码** —— web 后端用 Fernet 对称加密后存 BLOB。
+   详见 `web/backend/secret.py` 和 `docs/collection-sync.md`。
 
 ## key 轮换流程（推荐）
 
