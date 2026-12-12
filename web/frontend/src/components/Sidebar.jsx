@@ -218,8 +218,16 @@ function SidebarBottomNav() {
   const onSettings = loc.pathname.startsWith('/settings')
   const onMonitor = loc.pathname.startsWith('/monitor')
   const onStats = loc.pathname.startsWith('/stats')
+  const onTranscripts = loc.pathname.startsWith('/transcripts')
   return (
     <div className="sidebar-bottom-nav">
+      <NavLink
+        to="/transcripts"
+        className={'sidebar-bottom-link' + (onTranscripts ? ' active' : '')}
+      >
+        <span className="icon">📄</span>
+        <span className="label">文稿</span>
+      </NavLink>
       <NavLink
         to="/stats"
         className={'sidebar-bottom-link' + (onStats ? ' active' : '')}

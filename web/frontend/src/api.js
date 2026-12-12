@@ -148,6 +148,13 @@ export const api = {
   // M3: ASR
   getTranscript: (id) => request(`/api/bookmarks/${id}/transcript`),
   transcribe: (id) => request(`/api/bookmarks/${id}/transcribe`, { method: 'POST' }),
+  listTranscripts: (params = {}) => {
+    const q = new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')
+    )
+    return request('/api/asr/transcripts?' + q.toString())
+  },
+  getTranscriptDetail: (id) => request(`/api/asr/transcripts/${id}`),
 
   // M5: import/export
   exportBookmarks: (format) => request('/api/export?format=' + format),

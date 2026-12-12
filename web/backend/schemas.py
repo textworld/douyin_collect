@@ -288,6 +288,41 @@ class TranscriptView(BaseModel):
     updated_at: str
 
 
+class TranscriptSegmentView(BaseModel):
+    start: float = 0.0
+    end: float = 0.0
+    text: str = ""
+
+
+class TranscriptDetailView(TranscriptView):
+    """文稿详情（含时间轴分段）。"""
+    segments: list[TranscriptSegmentView] = []
+
+
+class TranscriptListItem(BaseModel):
+    """文稿列表行：视频信息 + 转写状态 + 文稿预览。"""
+    id: int                      # bookmark_id
+    title: str | None = None
+    url: str | None = None
+    duration: float | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    transcript_status: str | None = None
+    transcript_id: int | None = None
+    provider: str | None = None
+    language: str | None = None
+    transcribe_duration: float | None = None
+    transcribed_at: str | None = None
+    preview: str = ""
+    has_text: bool = False
+
+
+class TranscriptListResponse(BaseModel):
+    items: list[TranscriptListItem]
+    total: int
+    counts: dict[str, int]
+
+
 # ─── Import / Export ──────────────────────────────────
 
 

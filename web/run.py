@@ -185,6 +185,7 @@ def pid_alive(pid: int) -> bool:
             out = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
                 capture_output=True, text=True, check=False,
+                encoding="utf-8", errors="replace",
             )
             return str(pid) in out.stdout
         else:

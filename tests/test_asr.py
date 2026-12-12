@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -15,7 +16,10 @@ from backend import asr  # noqa: E402
 
 
 def test_stub_returns_empty():
-    audio = Path("/tmp/_test_audio.mp3")
+    # Windows 没有 /tmp，用系统临时目录（跨平台）
+    fd, tmp_name = tempfile.mkstemp(suffix=".mp3", prefix="_test_audio_")
+    os.close(fd)
+    audio = Path(tmp_name)
     audio.write_bytes(b"\x00" * 64)
     try:
         r = asr.transcribe(audio, language="zh")
@@ -23,7 +27,7 @@ def test_stub_returns_empty():
         assert r.text == ""
         assert r.language == "zh"
     finally:
-        audio.unlink()
+        audio.unlink(missing_ok=True)
 
 
 def test_factory_default_is_stub():

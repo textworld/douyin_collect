@@ -261,15 +261,27 @@ DOUYIN_AGENT_PROXY_MODE=none
 
 环境变量：
 ```bash
-export ASR_PROVIDER=whisper         # stub / whisper / dashscope
+export ASR_PROVIDER=qwen            # qwen / stub / whisper / dashscope
+
+# qwen（本地 Qwen3-ASR，独立 venv，GPU 推理）
+export ASR_QWEN_PYTHON="C:\Users\textz\qwen3-asr\.venv\Scripts\python.exe"
+export ASR_QWEN_DEVICE=cuda:0       # 或 cpu
+# 可选：
+export ASR_QWEN_SCRIPT="C:\Users\textz\qwen3-asr\transcribe.py"   # 默认 venv 根目录下
+export ASR_QWEN_MODEL="模型目录"                                   # 默认 transcribe.py 内置
+export ASR_QWEN_TIMEOUT=7200      # 单次子进程超时秒数
+
+# 或
+export ASR_PROVIDER=whisper
 export OPENAI_API_KEY=sk-...        # whisper 时必填
 # 或
 export DASHSCOPE_API_KEY=sk-...     # dashscope 时必填
 ```
 
 API：
-- `POST /api/bookmarks/{id}/transcribe` —— 异步触发
+- `POST /api/bookmarks/{id}/transcribe` —— 异步触发单个转写（本地文件缺失时自动从 OSS 拉临时副本）
 - `GET /api/bookmarks/{id}/transcript` —— 取结果
+- `POST /api/bookmarks/transcribe_oss_batch?limit=50` —— 批量转写 OSS 上的视频（跳过已完成的，返回 `{"enqueued": n}`）
 
 转写会写回 `bookmarks.transcript_status` 和 `transcripts` 表。
 

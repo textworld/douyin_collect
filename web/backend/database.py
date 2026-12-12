@@ -1831,6 +1831,86 @@ def get_transcript(db_path: Path, bookmark_id: int) -> dict | None:
         return dict(row) if row else None
 
 
+#: 文稿列表排序白名单
+TRANSCRIPT_SORTS = {
+    "created_desc":  "b.created_at DESC",
+    "created_asc":   "b.created_at ASC",
+    "updated_desc":  "(t.updated_at IS NULL), t.updated_at DESC",
+    "updated_asc":   "(t.updated_at IS NULL) DESC, t.updated_at ASC",
+    "duration_desc": "(COALESCE(t.duration, b.duration) IS NULL), COALESCE(t.duration, b.duration) DESC",
+}
+
+#: 文稿状态筛选白名单（none = 尚未转写）
+TRANSCRIPT_STATUS_VALUES = ("done", "pending", "failed", "none")
+
+
+def list_transcripts(
+    db_path: Path,
+    *,
+    status: str | None = None,
+    search: str | None = None,
+    sort: str = "created_desc",
+    limit: int = 30,
+    offset: int = 0,
+) -> dict:
+    """列出云端视频的文稿情况（视频信息 + 转写状态 + 文稿预览）。
+
+    只统计有 OSS 副本的 video 书签（与批量转写的候选池一致）。
+
+    Returns: {"items": [...], "total": n, "counts": {"total","done","pending","failed","none"}}
+    """
+    base_where = "b.type = 'video' AND b.oss_url IS NOT NULL AND b.oss_url != ''"
+    params: list = []
+    if search:
+        base_where += " AND b.title LIKE ?"
+        params.append(f"%{search}%")
+    if status in TRANSCRIPT_STATUS_VALUES:
+        if status == "none":
+            base_where += " AND b.transcript_status IS NULL"
+        else:
+            base_where += " AND b.transcript_status = ?"
+            params.append(status)
+    order = TRANSCRIPT_SORTS.get(sort, TRANSCRIPT_SORTS["created_desc"])
+
+    with conn_ctx(db_path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT b.id, b.title, b.url, b.duration, b.created_at, b.updated_at,
+                   b.transcript_status,
+                   t.id AS transcript_id, t.provider, t.language, t.text,
+                   t.duration AS transcribe_duration, t.updated_at AS transcribed_at
+            FROM bookmarks b
+            LEFT JOIN transcripts t ON t.bookmark_id = b.id
+            WHERE {base_where}
+            ORDER BY {order}
+            LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+
+        counts = {"total": 0, "done": 0, "pending": 0, "failed": 0, "none": 0}
+        for r in conn.execute(
+            f"""
+            SELECT COALESCE(b.transcript_status, 'none') AS s, COUNT(*) AS n
+            FROM bookmarks b
+            WHERE {base_where}
+            GROUP BY s
+            """,
+            params,
+        ).fetchall():
+            counts[r["s"]] = r["n"]
+            counts["total"] += r["n"]
+
+    items = []
+    for r in rows:
+        d = dict(r)
+        text = d.pop("text") or ""
+        d["preview"] = text[:120].strip()
+        d["has_text"] = bool(text.strip())
+        items.append(d)
+    return {"items": items, "total": counts["total"], "counts": counts}
+
+
 # ─── OSS Settings（单行表 id=1）───────────────────────────
 
 
